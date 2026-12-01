@@ -1506,3 +1506,35 @@ def test_selection_info_log_is_three_lines(tmp_path, monkeypatch, caplog):
         assert info == [f'{name}: started',
                         f'{name}: processing 3 geometries',
                         f'{name}: finished'], info
+
+
+def test_run_jobs_pool_uses_spawn(monkeypatch):
+    """Worker pools must use 'spawn', never 'fork': polars' thread pool is
+    already running in the parent, and forked workers can deadlock on its
+    locks in pl.read_csv."""
+    import multiprocessing
+    import resdlem_force.ee_utils as eu
+    used = []
+
+    class FakePool:
+        def __init__(self, processes, initializer, initargs):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def imap_unordered(self, fn, jobs):
+            return map(fn, jobs)
+
+    class FakeCtx:
+        Pool = FakePool
+
+    def fake_get_context(method=None):
+        used.append(method)
+        return FakeCtx()
+
+    monkeypatch.setattr(multiprocessing, 'get_context', fake_get_context)
+    monkeypatch.setattr(multiprocessing, 'Pool', None)  # plain Pool must not be used
+    out = list(eu.run_jobs(lambda j: j * 2, [1, 2, 3], RunConfig(project='x', n_workers=2)))
+    assert sorted(out) == [2, 4, 6]
+    assert used == ['spawn']

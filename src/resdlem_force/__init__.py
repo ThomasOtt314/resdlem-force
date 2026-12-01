@@ -12,7 +12,7 @@ from .quota import (QuotaExceededError, QuotaUnavailableError,
 
 logging.getLogger('resdlem_force').addHandler(logging.NullHandler())
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 __all__ = ['RunConfig', 'extract_urma', 'select_urma_cells',
            'select_prism_cells', 'plot_cells',
            'quota_status', 'estimate_eecu_hours', 'QuotaExceededError',

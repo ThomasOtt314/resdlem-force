@@ -114,10 +114,15 @@ def run_jobs(fn, jobs: list, cfg):
     """Yield fn(job) for each job, in completion order.
 
     n_workers == 1 (or a single job) runs in this process. Otherwise a
-    multiprocessing pool is used, each worker initializing Earth Engine once
-    -- the same pattern as urma_download_v2.py. Scripts that call this must
-    sit under `if __name__ == '__main__':` (required by multiprocessing on
-    macOS/Windows).
+    multiprocessing pool is used, each worker initializing Earth Engine once.
+
+    The pool always uses the 'spawn' start method, on every platform. With
+    'fork' (the Linux default before Python 3.14) each worker inherits a
+    copy of polars' thread-pool state, including locks held at the moment
+    of the fork but not the threads that would release them, so workers
+    can deadlock in pl.read_csv; polars documents that fork is unsafe.
+    Spawned workers start a fresh interpreter, so scripts that call this
+    must sit under `if __name__ == '__main__':`.
     """
     if not jobs:
         return
@@ -127,8 +132,9 @@ def run_jobs(fn, jobs: list, cfg):
             yield fn(j)
         return
     n = min(cfg.n_workers, len(jobs))
-    with multiprocessing.Pool(processes=n, initializer=init_ee,
-                              initargs=(cfg.project, cfg.base_url)) as pool:
+    ctx = multiprocessing.get_context('spawn')
+    with ctx.Pool(processes=n, initializer=init_ee,
+                  initargs=(cfg.project, cfg.base_url)) as pool:
         yield from pool.imap_unordered(fn, jobs)
 
 
