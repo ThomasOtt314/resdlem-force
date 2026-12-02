@@ -53,6 +53,7 @@ See `scripts/` folder for full examples.
 | [`select_urma_cells`](#select_urma_cells) | reservoir polygons → URMA 2.5 km cells (met variables) |
 | [`select_prism_cells`](#select_prism_cells) | reservoir polygons → PRISM 800 m cells (precipitation) |
 | [`extract_urma`](#extract-forcing-data) | URMA and PRISM cells → daily forcing data (pandas DataFrame) |
+| [`extract_urma_cfs`](#extract-urma-cfs-forecast) | URMA and PRISM cells → 42-day CFS forecast bias-corrected to URMA (`urma_cfs`) and PRISM precipitation (`prism_cfs`), 16 members and ensemble statistics (pandas DataFrame) |
 | [`plot_cells`](#plot_cells) | maps of a reservoir and its selected cells |
 
 ---
@@ -77,7 +78,8 @@ Settings passed to every function as `config`. Only `project` is required; the r
 | `retry_wait_secs` | base wait between retries (grows each attempt) | `10.0` |
 | `download_timeout_secs` | timeout for each data download | `600.0` |
 | `check_quota` | before extracting, estimate the run's compute and stop if it is more than the project's remaining monthly Earth Engine quota | `True` |
-| `eecu_s_per_reservoir_day` | cost per reservoir-day used for that estimate (EECU-seconds) | `0.012` |
+| `eecu_s_per_reservoir_day` | `extract_urma` cost per reservoir-day used for that estimate (EECU-seconds; measured 0.024 for a one-day update, less per day for multi-day runs) | `0.03` |
+| `eecu_s_per_reservoir_member_day_cfs` | `extract_urma_cfs` cost per reservoir × member × forecast day (EECU-seconds; measured 0.0099) | `0.012` |
 | `quota_fraction` | stop if the estimate is more than this fraction of the remaining quota | `1.0` |
 | `base_url` | Earth Engine endpoint; `None` = the standard endpoint | high-volume endpoint |
 
@@ -201,6 +203,76 @@ A pandas DataFrame, one row per reservoir and day.
 
 ---
 
+### Extract URMA-CFS Forecast
+
+`resdlem_force.extract_urma_cfs(table, id_col, config, init_date=None, ...)`
+
+URMA and PRISM cells in, the 42-day CFSv2 forecast out: met variables bias-corrected to URMA (`urma_cfs`), precipitation bias-corrected to PRISM (`prism_cfs`), for each of the 16 ensemble members and, optionally, the ensemble statistics.
+
+#### Inputs
+
+| argument | description |
+| --- | --- |
+| `table` | same table as `extract_urma`: the ID column, `urma_cells` and `prism_cells` |
+| `id_col` | name of the unique reservoir ID column |
+| `config` | `resdlem_force.RunConfig(project='your-ee-project')` |
+| `init_date` | optional: the CFS run (`'YYYY-MM-DD'`); default the newest run. Older runs only keep some of their days |
+| `members` | optional: members to extract; default all 16 (`ens01`–`ens16`). Ensemble statistics can be added: `ens_mean`, `ens_median`, `ens_min`, `ens_max`, `ens_p10`, `ens_p25`, `ens_p75`, `ens_p90` |
+| `precip` | optional: `False` skips precipitation (no `pr`, no `prism_cells` column needed); default `True` |
+| `allow_partial` | optional: as in `extract_urma` |
+
+#### Output
+
+A pandas DataFrame, one row per reservoir, member and forecast day.
+
+| column | description | units |
+| --- | --- | --- |
+| ID (id\_col) | your reservoir ID, as text |  |
+| `init_date` | the CFS run, `YYYYMMDD` |  |
+| `member` | `ens01` … `ens16`, or a statistic such as `ens_p10` |  |
+| `lead_day` | 1–42 |  |
+| `date` | forecast day, `YYYYMMDD` |  |
+| `pr`, `tmax`, `tmin`, `vpd`, `vs2m`, `srad`, `etr`, `eto`, `th`, `sph`, `pres` | as in `extract_urma` | as in `extract_urma` |
+| `pr_source` | `prism_cfs` |  |
+| `processed_date` | date the rows were produced, `YYYY-MM-DD` |  |
+
+#### Example
+
+```python
+import geopandas as gpd
+import resdlem_force
+
+if __name__ == '__main__':
+    cfg = resdlem_force.RunConfig(project='your-ee-project')
+    res = gpd.read_file('reservoirs.gpkg')
+
+    urma = resdlem_force.select_urma_cells(res, id_col='ID', config=cfg)
+    prism = resdlem_force.select_prism_cells(res, id_col='ID', config=cfg)
+    table = urma[['ID', 'geometry']].rename_geometry('urma_cells')
+    p = prism.set_index('ID').geometry
+    table['prism_cells'] = gpd.GeoSeries(
+        p.reindex(table['ID']).values, index=table.index, crs=p.crs)
+
+    # newest CFS run, 16 members plus the ensemble mean and 10th / 90th percentiles
+    members = [f'ens{i:02d}' for i in range(1, 17)] + ['ens_mean', 'ens_p10', 'ens_p90']
+    df = resdlem_force.extract_urma_cfs(table, id_col='ID', config=cfg,
+                                        members=members)
+```
+
+#### How the forecast is built
+
+The CFS anomaly of each member and day (forecast vs the CFS reforecast climatology) is applied to the 1991–2020 climatology of the forecast day's month-day, then averaged over the reservoir's cells like `extract_urma`. The CFS value is taken from the 0.94° cell each URMA / PRISM pixel falls in.
+
+1. `tmax`, `tmin`: URMA climatology + CFS difference.
+2. `srad`, `eto`, `etr`, `pres`, `vs2m`: URMA climatology × CFS ratio (wind adjusted from 10 m to 2 m).
+3. `th`: URMA climatology + CFS direction difference, wrapped to 0–360°.
+4. `vpd` and `sph`: calculated from the corrected temperatures, vapor pressure and pressure.
+5. `pr`: CFS daily share (`PRATE_G`) × the PRISM 4 km climatology summed over the run's 42 days (`prism_cfs`).
+
+Ensemble statistics (`ens_p10` etc.) are statistics of the 16 member anomalies, applied like a member. For `tmax`, `tmin`, `srad`, `eto`, `etr`, `pres`, `vs2m` and `pr` that equals the statistic of the corrected members. `vpd` and `sph` of a statistic are calculated from the statistic of their inputs, which come from different members, so they are not exactly the statistic of the members' `vpd` / `sph`.
+
+---
+
 ### plot_cells
 
 `resdlem_force.plot_cells(geometry, id_col, config, ids, out_dir, ...)`
@@ -247,6 +319,9 @@ All read from Google Earth Engine.
 | PRISM daily 4 km | `OREGONSTATE/PRISM/ANd` | `pr` fallback (`ppt`) |
 | URMA water mask | `projects/climate-engine-pro/assets/noaa-urma/ancillary/water_mask` | URMA cell selection |
 | URMA-grid elevation | `projects/climate-engine-pro/assets/noaa-urma/ancillary/elevation` | URMA cell selection, `ELEV_M` |
+| CFSv2 anomalies | `projects/climate-engine-pro/assets/ce-cfsv2-anomaly/ens01` … `ens16` | CFS forecast |
+| URMA climatology | `projects/climate-engine-pro/assets/mm-dd-climatologies/urma-climos` | CFS forecast, all variables except `pr` |
+| PRISM 4 km climatology | `projects/climate-engine-pro/assets/mm-dd-climatologies/prism4km-climos` | CFS forecast `pr` |
 
 ## License
 

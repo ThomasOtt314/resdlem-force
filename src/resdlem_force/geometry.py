@@ -234,3 +234,32 @@ def chunk_by_size(ids: list, sizes: dict, max_items: int,
     if cur:
         chunks.append(cur)
     return chunks
+
+
+def _morton(x: int, y: int, bits: int = 16) -> int:
+    """Z-order key: the bits of x and y interleaved."""
+    key = 0
+    for b in range(bits):
+        key |= ((x >> b) & 1) << (2 * b) | ((y >> b) & 1) << (2 * b + 1)
+    return key
+
+
+def spatial_order(ids, geoms_ll) -> list:
+    """ids ordered by location: Z-order (Morton) key of each geometry's
+    centroid in lon/lat, ties broken by id. Neighbours in the list are
+    mostly neighbours on the map, so consecutive chunks cover compact
+    areas. Missing / empty geometries go last, by id."""
+    ids = list(ids)
+    pts = [None if g is None or g.is_empty else g.centroid for g in geoms_ll]
+    ok = [p for p in pts if p is not None]
+    if not ok:
+        return sorted(ids)
+    x0 = min(p.x for p in ok)
+    y0 = min(p.y for p in ok)
+    span = max(max(p.x for p in ok) - x0, max(p.y for p in ok) - y0) or 1.0
+    scale = (2 ** 16 - 1) / span
+    big = 1 << 40
+    keys = {i: (big if p is None else
+                _morton(int((p.x - x0) * scale), int((p.y - y0) * scale)), i)
+            for i, p in zip(ids, pts)}
+    return sorted(ids, key=keys.get)

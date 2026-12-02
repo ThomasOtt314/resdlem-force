@@ -56,7 +56,8 @@ from .ee_utils import (Progress, download_csv, get_info, init_ee,
                        run_jobs, solve_split)
 from . import grids
 from .geometry import (chunk_by_size, geojson_bytes, ids_as_str,
-                       load_geometries, reproject, to_geojson)
+                       load_geometries, reproject, spatial_order,
+                       to_geojson)
 from .met import prep_image
 from .quota import QuotaExceededError, check_quota
 
@@ -176,12 +177,22 @@ def _date_blocks(date_list, n):
     return [labels[k:k + n] for k in range(0, len(labels), n)]
 
 
-def _prepare(data, *, id_col, urma_col, prism_col, urma_crs, prism_crs,
-             dates, start, end, config: RunConfig,
-             precip: bool = True) -> Plan:
-    """Jobs from the URMA cells (met; URMA precip fallback) and the PRISM
-    800 m cells (PRISM precip). No reservoir polygon is used."""
-    date_list = normalize_dates(dates, start, end)
+@dataclass
+class Geometries:
+    """Cell geometries of the reservoirs to extract, split into request
+    chunks. met_geo: id -> GeoJSON of the URMA cells (EPSG:4326);
+    grid_geo: {'prism800': id -> GeoJSON of the PRISM 800 m cells} when
+    precip; chunks: lists of ids; excluded: ids with no URMA cells."""
+    met_geo: dict
+    grid_geo: dict
+    chunks: list
+    excluded: list
+
+
+def _geometries(data, *, id_col, urma_col, prism_col, urma_crs, prism_crs,
+                config: RunConfig, precip: bool = True) -> Geometries:
+    """Input table -> cell geometries and request chunks (main process).
+    Shared by extract_urma and extract_urma_cfs."""
     if precip and not prism_col:
         raise ValueError('precip=True needs prism_cells_col (PRISM 800 m '
                          'cells from select_prism_cells); or precip=False')
@@ -212,8 +223,8 @@ def _prepare(data, *, id_col, urma_col, prism_col, urma_crs, prism_crs,
     # --- URMA cells: met geometry (and URMA precip fallback) -------------------
     cells = load_geometries(t, id_col, _URMA, ucrs, label='URMA cell',
                             expect_valid=True)
-    met_geo = dict(zip(cells.ids, to_geojson(
-        reproject(cells.geoms, cells.crs, 'EPSG:4326'))))
+    cells_ll = reproject(cells.geoms, cells.crs, 'EPSG:4326')
+    met_geo = dict(zip(cells.ids, to_geojson(cells_ll)))
     log.info('URMA cells: %d reservoirs', len(met_geo))
 
     # --- PRISM 800 m cells: precip geometry (prism800 AND prism4k) ---------
@@ -225,7 +236,13 @@ def _prepare(data, *, id_col, urma_col, prism_col, urma_crs, prism_crs,
             reproject(pc.geoms, pc.crs, 'EPSG:4326'))))
         log.info('PRISM cells: %d reservoirs', len(pc.ids))
 
-    run_ids = sorted(met_geo)                     # sorted: stable chunks
+    # Chunks are compact areas: reservoirs ordered by location (Z-order of
+    # the URMA cells' centroid), ties by ID so chunks are stable. Earth
+    # Engine computes whole tiles, so a request whose reservoirs are close
+    # together touches fewer tiles; measured 2026-12-01 on 1000-reservoir
+    # chunks: about half the EECU of a chunk in ID order. Values do not
+    # depend on the chunking.
+    run_ids = spatial_order(cells.ids, cells_ll)
     # every geometry a request may carry must fit the byte budget
     sizes = {i: tuple([geojson_bytes(met_geo[i])]
                       + [geojson_bytes(grid_geo[s][i]) for s in grid_geo])
@@ -240,6 +257,20 @@ def _prepare(data, *, id_col, urma_col, prism_col, urma_crs, prism_crs,
     largest = max(max(sz) for sz in sizes.values())
     log.info('chunking: %d chunks (largest single geometry %.2f MB)',
              len(chunks), largest / 1e6)
+    return Geometries(met_geo, grid_geo, chunks, sorted(excluded))
+
+
+def _prepare(data, *, id_col, urma_col, prism_col, urma_crs, prism_crs,
+             dates, start, end, config: RunConfig,
+             precip: bool = True) -> Plan:
+    """Jobs from the URMA cells (met; URMA precip fallback) and the PRISM
+    800 m cells (PRISM precip). No reservoir polygon is used."""
+    date_list = normalize_dates(dates, start, end)
+    g = _geometries(data, id_col=id_col, urma_col=urma_col,
+                    prism_col=prism_col, urma_crs=urma_crs,
+                    prism_crs=prism_crs, config=config, precip=precip)
+    met_geo, grid_geo, chunks = g.met_geo, g.grid_geo, g.chunks
+    run_ids = sorted(met_geo)
 
     blocks = _date_blocks(date_list, config.days_per_request)
     jobs = []
@@ -258,7 +289,7 @@ def _prepare(data, *, id_col, urma_col, prism_col, urma_crs, prism_crs,
              '%d jobs, %d reservoirs%s', len(date_list), len(blocks),
              config.days_per_request, len(chunks), len(jobs), len(run_ids),
              '' if precip else ' (precip OFF: URMA met only)')
-    return Plan(id_col, jobs, sorted(excluded), precip)
+    return Plan(id_col, jobs, g.excluded, precip)
 
 
 # ---------------------------------------------------------------------------

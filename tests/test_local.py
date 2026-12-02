@@ -1538,3 +1538,200 @@ def test_run_jobs_pool_uses_spawn(monkeypatch):
     out = list(eu.run_jobs(lambda j: j * 2, [1, 2, 3], RunConfig(project='x', n_workers=2)))
     assert sorted(out) == [2, 4, 6]
     assert used == ['spawn']
+
+
+# --- CFS bias-corrected forecast ------------------------------------------------
+def test_run_month_days_and_leap_day():
+    from resdlem_force.urma_cfs import month_day, run_month_days
+    labels, mds = run_month_days('20261130')
+    assert len(labels) == len(mds) == 42
+    assert labels[0] == '20261201' and labels[-1] == '20270111'
+    assert mds[0] == '12-01' and mds[-1] == '01-11'
+    assert month_day('20261201') == '12-01'
+    _, mds_leap = run_month_days('2028-02-27')        # 2028 is a leap year
+    assert mds_leap[:3] == ['02-28', '02-29', '03-01']
+
+
+class _FakeBandImg:
+    """Single-value stand-in for ee.Image, enough for corrected_met."""
+
+    def __init__(self, bands):
+        self.bands = dict(bands)
+
+    def _v(self):
+        assert len(self.bands) == 1, self.bands
+        return next(iter(self.bands.values()))
+
+    def _op(self, other, f):
+        o = other._v() if isinstance(other, _FakeBandImg) else other
+        return _FakeBandImg({'x': f(self._v(), o)})
+
+    def select(self, b):
+        return _FakeBandImg({b: self.bands[b]})
+
+    def rename(self, b):
+        return _FakeBandImg({b: self._v()})
+
+    def add(self, o): return self._op(o, lambda a, b: a + b)
+    def subtract(self, o): return self._op(o, lambda a, b: a - b)
+    def multiply(self, o): return self._op(o, lambda a, b: a * b)
+    def divide(self, o): return self._op(o, lambda a, b: a / b)
+    def pow(self, o): return self._op(o, lambda a, b: a ** b)
+    def max(self, o): return self._op(o, max)
+    def mod(self, o): return self._op(o, math.fmod)   # sign of dividend
+
+    def exp(self):
+        return _FakeBandImg({'x': math.exp(self._v())})
+
+
+def test_corrected_met_formulas(monkeypatch):
+    """Every corrected variable against an independent calculation."""
+    import resdlem_force.urma_cfs as fc
+    monkeypatch.setattr(fc.ee.Image, 'cat', staticmethod(
+        lambda imgs: _FakeBandImg({k: v for i in imgs for k, v in i.bands.items()})))
+    climo = _FakeBandImg({'TMAX': 13.7, 'TMIN': 5.2, 'EA': 0.92, 'PRES': 101679.0,
+                      'WIND': 2.23, 'SRAD_TCDC': 101.9, 'ETo': 1.02,
+                      'ETr': 1.23, 'WDIR': 350.0})
+    anom = _FakeBandImg({'TMAX': -1.45, 'TMIN': 4.31, 'EA': 1.61, 'PRES': 0.986,
+                     'WIND': 0.77, 'DSWRF': 0.38, 'ETO': 0.47, 'ETR': 0.38,
+                     'DRI': 25.0})
+    out = fc.corrected_met(climo, anom).bands
+
+    tmax, tmin = 13.7 - 1.45, 5.2 + 4.31
+    ea, p = 0.92 * 1.61, 101679.0 * 0.986
+
+    def es(t):
+        return 0.6108 * math.exp(17.27 * t / (t + 237.3))
+    assert out['tmax'] == pytest.approx(tmax)
+    assert out['tmin'] == pytest.approx(tmin)
+    assert out['pres'] == pytest.approx(p)
+    assert out['vs2m'] == pytest.approx(
+        2.23 * 4.87 / math.log(67.8 * 10 - 5.42) * 0.77)
+    assert out['srad'] == pytest.approx(101.9 * 0.38)
+    assert out['eto'] == pytest.approx(1.02 * 0.47)
+    assert out['etr'] == pytest.approx(1.23 * 0.38)
+    assert out['th'] == pytest.approx(15.0)              # 350 + 25 wrapped
+    assert out['vpd'] == pytest.approx(max(0.0, (es(tmax) + es(tmin)) / 2 - ea))
+    assert out['sph'] == pytest.approx(0.622 * ea / (p / 1000 - 0.378 * ea))
+    # negative direction sum wraps into [0, 360) too
+    neg = fc.corrected_met(climo, _FakeBandImg({**anom.bands, 'DRI': -355.0})).bands
+    assert neg['th'] == pytest.approx(355.0)
+
+
+def _fake_forecast(monkeypatch, prism_climo_days=None, missing=()):
+    """extract_urma_cfs with Earth Engine replaced."""
+    import resdlem_force.urma_cfs as fc
+    import resdlem_force.ee_utils as eu
+    from resdlem_force.config import ID_PROP
+    _stub_ee(monkeypatch)
+    monkeypatch.setattr(eu, 'init_ee', lambda *a, **k: None)
+
+    def run_info(init_date, members, precip, cfg):
+        labels, mds = fc.run_month_days('20261130')
+        days = {m: {lab: k + 1 for k, lab in enumerate(labels)
+                    if lab not in missing} for m in members}
+        return '20261130', days, set(mds if prism_climo_days is None
+                                     else prism_climo_days)
+
+    def chunk(job, ids):
+        n = len(job['labels'])
+        df = pl.DataFrame({ID_PROP: [i for i in ids for _ in range(n)],
+                           'date': [d for _ in ids for d in job['labels']]})
+        df = df.with_columns([pl.lit(1.5).alias(c) for c in fc._MET])
+        if job['precip']:
+            df = df.with_columns(pl.lit(0.5).alias('pr'))
+        return df.with_columns(
+            pl.lit(job['init']).alias('init_date'),
+            pl.lit(job['member']).alias('member'),
+            pl.col('date').replace_strict(job['leads'], return_dtype=pl.Int64)
+            .alias('lead_day'))
+    monkeypatch.setattr(fc, '_run_info', run_info)
+    monkeypatch.setattr(fc, '_forecast_chunk', chunk)
+    return fc
+
+
+def test_extract_urma_cfs_end_to_end_fake_ee(monkeypatch):
+    import pandas as pd
+    fc = _fake_forecast(monkeypatch)
+    gdf, _, _ = _two_geom_inputs()            # 3 reservoirs with URMA cells
+    cfg = RunConfig(project='x', n_workers=1, check_quota=False)
+    df = fc.extract_urma_cfs(gdf, id_col='OWEN_ID', config=cfg,
+                                 members=['ens01', 'ens16'])
+    assert isinstance(df, pd.DataFrame)
+    assert list(df.columns) == ['OWEN_ID'] + fc.FORECAST_COLS_AFTER_ID
+    assert len(df) == 3 * 2 * 42
+    assert set(df['member']) == {'ens01', 'ens16'}
+    assert set(df['init_date']) == {'20261130'}
+    assert sorted(set(df['lead_day'])) == list(range(1, 43))
+    first = df[(df['OWEN_ID'] == 'a') & (df['member'] == 'ens01')]
+    assert first['date'].tolist()[0] == '20261201'
+    assert first['lead_day'].tolist()[:2] == [1, 2]
+    assert not df.isna().any().any()
+    assert list(zip(df['OWEN_ID'], df['member'], df['date'])) == sorted(
+        zip(df['OWEN_ID'], df['member'], df['date']))
+    # precip off: no pr, no PRISM cells needed
+    met = fc.extract_urma_cfs(gdf.drop(columns='prism_cells'),
+                                  id_col='OWEN_ID', config=cfg,
+                                  members=['ens01'], precip=False,
+                                  prism_cells_col=None)
+    assert 'pr' not in met.columns and 'pr_source' not in met.columns
+    assert len(met) == 3 * 42
+    assert set(df['pr_source']) == {'prism_cfs'}
+
+
+def test_cfs_forecast_missing_prism_climo_raises(monkeypatch):
+    fc = _fake_forecast(monkeypatch, prism_climo_days=['01-01', '01-02'])
+    gdf, _, _ = _two_geom_inputs()
+    cfg = RunConfig(project='x', n_workers=1, check_quota=False)
+    with pytest.raises(ValueError, match='missing 40 of the 42 month-days'):
+        fc.extract_urma_cfs(gdf, id_col='OWEN_ID', config=cfg,
+                                members=['ens01'])
+    # met only still works
+    met = fc.extract_urma_cfs(gdf.drop(columns='prism_cells'),
+                                  id_col='OWEN_ID', config=cfg,
+                                  members=['ens01'], precip=False,
+                                  prism_cells_col=None)
+    assert len(met) == 3 * 42
+
+
+def test_cfs_forecast_old_run_returns_stored_days(monkeypatch):
+    labels = [f'202612{d:02d}' for d in range(2, 32)]   # only 12-01 stored
+    fc = _fake_forecast(monkeypatch, missing=labels + [
+        '202701%02d' % d for d in range(1, 12)])
+    gdf, _, _ = _two_geom_inputs()
+    cfg = RunConfig(project='x', n_workers=1, check_quota=False)
+    df = fc.extract_urma_cfs(gdf, id_col='OWEN_ID', config=cfg,
+                                 members=['ens03'])
+    assert set(df['date']) == {'20261201'} and set(df['lead_day']) == {1}
+
+
+def test_cfs_forecast_member_validation(monkeypatch):
+    fc = _fake_forecast(monkeypatch)
+    gdf, _, _ = _two_geom_inputs()
+    cfg = RunConfig(project='x', n_workers=1, check_quota=False)
+    with pytest.raises(ValueError, match='members must be from'):
+        fc.extract_urma_cfs(gdf, id_col='OWEN_ID', config=cfg,
+                            members=['ens_p50'])
+    # ensemble statistics are allowed, alone or with members
+    df = fc.extract_urma_cfs(gdf, id_col='OWEN_ID', config=cfg,
+                             members=['ens01', 'ens_mean', 'ens_p90'])
+    assert set(df['member']) == {'ens01', 'ens_mean', 'ens_p90'}
+    assert len(df) == 3 * 3 * 42
+
+
+def test_spatial_order_groups_neighbours():
+    from shapely.geometry import Point
+    from resdlem_force.geometry import spatial_order
+    # two clusters far apart, ids interleaved so ID order mixes them
+    west = {f'r{k:02d}': Point(-120 + 0.01 * k, 40) for k in range(0, 20, 2)}
+    east = {f'r{k:02d}': Point(-75 + 0.01 * k, 40) for k in range(1, 20, 2)}
+    ids = sorted({**west, **east})
+    geoms = [({**west, **east})[i] for i in ids]
+    out = spatial_order(ids, geoms)
+    assert sorted(out) == ids                       # same ids, reordered
+    first, second = set(out[:10]), set(out[10:])
+    assert first in (set(west), set(east)) and second in (set(west), set(east))
+    assert spatial_order(ids, geoms) == out         # deterministic
+    # identical locations: ties broken by id; missing geometry goes last
+    same = spatial_order(['b', 'a', 'c'], [Point(0, 0), Point(0, 0), None])
+    assert same == ['a', 'b', 'c']

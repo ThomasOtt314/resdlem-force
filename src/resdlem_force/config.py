@@ -18,6 +18,25 @@ PRISM_4K_ID = 'OREGONSTATE/PRISM/ANd'
 ELEV_ID = 'projects/climate-engine-pro/assets/noaa-urma/ancillary/elevation'
 WM_ID = 'projects/climate-engine-pro/assets/noaa-urma/ancillary/water_mask'
 
+# CFS forecast (extract_urma_cfs): CFSv2 anomalies from each run's own
+# reforecast climatology, one collection per member (ens01-ens16), one image
+# per forecast date (system:index YYYYMMDD) with properties init_date
+# ('YYYYMMDD' text) and lead_day (1-42). Grid: global 0.94 deg, EPSG:4326.
+CFS_ANOM_ROOT = 'projects/climate-engine-pro/assets/ce-cfsv2-anomaly'
+CFS_MEMBERS = tuple(f'ens{i:02d}' for i in range(1, 17))
+# Per-pixel statistics of the 16 member anomalies, same layout as a member.
+CFS_STATS = ('ens_mean', 'ens_median', 'ens_min', 'ens_max', 'ens_p10',
+             'ens_p25', 'ens_p75', 'ens_p90')
+CFS_LEAD_DAYS = 42
+# Base climatologies the anomalies are applied to: one image per month-day
+# (system:index 'MM-DD', 02-29 included), 1991-2020.
+# URMA: URMA grid; TMAX/TMIN C, EA kPa, PRES Pa, WIND m/s at 10 m,
+# SRAD_TCDC W/m2, ETo/ETr mm/day, WDIR deg (checked 2026-12-01).
+# PRISM 4 km: PRISM 4 km grid, ppt mm/day.
+URMA_CLIMO_ID = 'projects/climate-engine-pro/assets/mm-dd-climatologies/urma-climos'
+PRISM_CLIMO_ID = ('projects/climate-engine-pro/assets/mm-dd-climatologies/'
+                  'prism4km-climos')
+
 HIGH_VOLUME_URL = 'https://earthengine-highvolume.googleapis.com'
 
 # The ONLY source of grid information (resdlem_force.grids): the reference
