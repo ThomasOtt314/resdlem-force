@@ -1650,6 +1650,11 @@ def _fake_forecast(monkeypatch, prism_climo_days=None, missing=()):
             .alias('lead_day'))
     monkeypatch.setattr(fc, '_run_info', run_info)
     monkeypatch.setattr(fc, '_forecast_chunk', chunk)
+    # these tests exercise the Earth Engine engine (engine='ee'); the local
+    # engine has its own tests below
+    import functools
+    monkeypatch.setattr(fc, 'extract_urma_cfs',
+                        functools.partial(fc.extract_urma_cfs, engine='ee'))
     return fc
 
 
@@ -1875,6 +1880,10 @@ def _fake_gridmet(monkeypatch, avail=None):
         return cg._long_frame(pl.DataFrame(cols), job)
     monkeypatch.setattr(cg, '_gridmet_chunk', chunk)
     cg._calls = calls
+    # these tests exercise engine='ee'; the local engine is tested below
+    import functools
+    monkeypatch.setattr(cg, 'extract_cfs_gridmet',
+                        functools.partial(cg.extract_cfs_gridmet, engine='ee'))
     return cg
 
 
@@ -1967,3 +1976,243 @@ def test_gridmet_cell_selection_uses_gridmet_grid(monkeypatch):
         pc.grid_from_ee('urma', RunConfig(project='x'))
     from resdlem_force.config import GRID_REFERENCE, CFS_GRIDMET_BIAS_ID
     assert GRID_REFERENCE['gridmet'] == (CFS_GRIDMET_BIAS_ID, 'tmmx', None)
+
+
+# --- extract_urma_cfs local engine -------------------------------------------------
+def test_local_correct_met_equals_ee_formulas(monkeypatch):
+    """numpy correction == urma_cfs.corrected_met (the Earth Engine
+    expression) on the same inputs."""
+    import resdlem_force.urma_cfs as fc
+    from resdlem_force.urma_cfs_local import (ANOM_BANDS, CLIMO_BANDS, MET,
+                                              correct_met)
+    monkeypatch.setattr(fc.ee.Image, 'cat', staticmethod(
+        lambda imgs: _FakeBandImg({k: v for i in imgs
+                                   for k, v in i.bands.items()})))
+    climo = {'TMAX': 13.7, 'TMIN': 5.2, 'EA': 0.92, 'PRES': 101679.0,
+             'WIND': 2.23, 'SRAD_TCDC': 101.9, 'ETo': 1.02, 'ETr': 1.23,
+             'WDIR': 350.0}
+    anom = {'TMAX': -1.45, 'TMIN': 4.31, 'EA': 1.61, 'PRES': 0.986,
+            'WIND': 0.77, 'DSWRF': 0.38, 'ETO': 0.47, 'ETR': 0.38,
+            'DRI': -355.0, 'PRATE_G': 0.1}
+    ee_out = fc.corrected_met(_FakeBandImg(climo), _FakeBandImg(anom)).bands
+    C = np.array([[climo[b] for b in CLIMO_BANDS]])
+    A = np.array([[anom[b] for b in ANOM_BANDS]])
+    loc = correct_met(C, A)
+    for b in MET:
+        assert loc[b][0] == pytest.approx(ee_out[b], rel=1e-12), b
+
+
+def test_local_reduce_mean_median_and_nan():
+    from resdlem_force.urma_cfs_local import _reduce
+    vals = np.array([[1.0, np.nan], [3.0, 5.0], [10.0, np.nan],
+                     [20.0, 30.0]])                      # 4 pixels x 2 days
+    # reservoir 0: pixels 0,1; reservoir 1: pixel 2; reservoir 2: pixels 1,3
+    res_idx = np.array([0, 0, 1, 2, 2])
+    pix_idx = np.array([0, 1, 2, 1, 3])
+    m = _reduce(vals, res_idx, pix_idx, 3)
+    assert m[0].tolist() == [2.0, 5.0]                  # NaN skipped
+    assert m[1, 0] == 10.0 and np.isnan(m[1, 1])        # all NaN -> NaN
+    assert m[2].tolist() == [11.5, 17.5]                # shared pixel 1
+    md = _reduce(vals, res_idx, pix_idx, 3, median=True)
+    assert md[0].tolist() == [2.0, 5.0] and md[1, 0] == 10.0
+
+
+def test_local_pixel_keys_and_cells():
+    from resdlem_force.urma_cfs_local import PixelGrid
+    k = PixelGrid.key([0, -5, 300000], [7, -3, -200000])
+    assert [a.tolist() for a in PixelGrid.split(k)] == [[0, -5, 300000],
+                                                        [7, -3, -200000]]
+    pg = PixelGrid(_urma_grid())
+    cell = reproject(np.array([_urma_cells(2, 2)], dtype=object),
+                     'EPSG:4326', pg.g.crs)[0]
+    keys = pg.pixels_in(cell)
+    assert len(keys) == 4
+    # the centres map back to the same keys, as lon/lat and as grid x/y
+    lon, lat = pg.centres_ll(keys)
+    assert sorted(pg.keys_ll(lon, lat)) == sorted(keys)
+    x, y = pg.centres_xy(keys)
+    assert sorted(pg.keys_of_rows(x, y, set(keys.tolist()))) == sorted(keys)
+    assert sorted(pg.keys_of_rows(lon, lat, set(keys.tolist()))) == \
+        sorted(keys)
+
+
+def _fake_local(monkeypatch, missing=(), ppt_gap=None):
+    """extract_urma_cfs (local engine) with Earth Engine replaced: fake
+    grids and getRegion rows. Climatology TMAX = the pixel centre's
+    longitude (so the pixel mapping shows in the result); other bands
+    constant."""
+    import resdlem_force.urma_cfs as fc
+    import resdlem_force.urma_cfs_local as lc
+    from resdlem_force.grid_cells import Grid
+    _stub_ee(monkeypatch)
+    grids_ = {'urma': _urma_grid(), 'prism800': _prism_grid(),
+              'cfs': Grid('EPSG:4326', 0.9374986945169713, -180.469,
+                          -0.9473684210526315, 89.750685),
+              'prism4k_climo': Grid('EPSG:4269', 0.041666666667,
+                                    -125.0208333333335, -0.041666666667,
+                                    49.9375000000005)}
+    monkeypatch.setattr(lc.grids, 'grid_from_ee', lambda s, cfg: grids_[s])
+    monkeypatch.setattr(lc, 'init_ee', lambda *a, **k: None)
+    import resdlem_force.ee_utils as eu
+    monkeypatch.setattr(eu, 'init_ee', lambda *a, **k: None)
+
+    def run_info(init_date, members, precip, cfg):
+        labels, mds = fc.run_month_days('20261130')
+        days = {m: {lab: k + 1 for k, lab in enumerate(labels)
+                    if (m, lab) not in missing} for m in members}
+        return '20261130', days, set(mds)
+    monkeypatch.setattr(fc, '_run_info', run_info)
+
+    climo = {'TMAX': None, 'TMIN': 5.0, 'EA': 1.0, 'PRES': 100000.0,
+             'WIND': 3.0, 'SRAD_TCDC': 150.0, 'ETo': 2.0, 'ETr': 3.0,
+             'WDIR': 350.0}
+    anom = {'TMAX': 1.0, 'TMIN': -1.0, 'EA': 1.1, 'PRES': 1.0, 'WIND': 0.5,
+            'DSWRF': 0.9, 'ETO': 1.2, 'ETR': 1.1, 'DRI': 20.0,
+            'PRATE_G': 0.03}
+
+    def fake_pull(job):
+        kind = job['kind']
+        if kind == 'anom':
+            times = [lc._millis(lc._lab_date(lab)) for lab in job['labels']]
+            bands = [f'{b}_{m}' for m in job['members'] for b in lc.ANOM_BANDS]
+        else:
+            times = [lc._millis(lc._md_date(md)) for md in job['mds']]
+            bands = lc.CLIMO_BANDS if kind == 'climo' else ['ppt']
+        rows = [['id', 'longitude', 'latitude', 'time'] + bands]
+        for x, y in job['pts']:
+            for ti, t in enumerate(times):
+                vals = []
+                for b in bands:
+                    if kind == 'climo':
+                        vals.append(x if b == 'TMAX' else climo[b])
+                    elif kind == 'ppt':
+                        vals.append(None if ppt_gap == ti else 2.0)
+                    else:
+                        band, m = b.rsplit('_', 1)
+                        if band == 'PRATE':                 # PRATE_G_<m>
+                            band, m = 'PRATE_G', b.split('_')[-1]
+                        lab = job['labels'][ti]
+                        vals.append(lc.NODATA if lab not in job['have'][m]
+                                    else anom[band])
+                rows.append([f'{ti}', x, y, t] + vals)
+        return ('ok', job['id'], rows, {'kind': job['kind'], 'seconds': 0.0, 'points': len(job['pts']), 'splits': 0})
+    monkeypatch.setattr(lc, 'run_jobs',
+                        lambda fn, jobs, cfg: (fake_pull(j) for j in jobs))
+    return fc
+
+
+def test_extract_urma_cfs_local_engine_fake_ee(monkeypatch):
+    import math as m_
+    import pandas as pd
+    fc = _fake_local(monkeypatch, missing={('ens02', '20261205')},
+                     ppt_gap=3)
+    gdf, _, urma_ll = _two_geom_inputs()
+    cfg = RunConfig(project='x', n_workers=1, check_quota=False)
+    df = fc.extract_urma_cfs(gdf, id_col='OWEN_ID', config=cfg,
+                             members=['ens01', 'ens02'], start='2026-12-01',
+                             end='2026-12-10')
+    assert isinstance(df, pd.DataFrame)
+    assert list(df.columns) == ['OWEN_ID'] + fc.FORECAST_COLS_AFTER_ID
+    # 3 reservoirs x (10 + 9) member-days; ens02 lacks 12-05
+    assert len(df) == 3 * 19
+    assert not ((df['member'] == 'ens02') & (df['date'] == '20261205')).any()
+    assert sorted(set(df['lead_day'])) == list(range(1, 11))
+    assert set(df['pr_source']) == {'prism_cfs'} and set(df['init_date']) == \
+        {'20261130'}
+    r = df[df['OWEN_ID'] == 'c'].iloc[0]
+    # constants through the formulas
+    ea, p = 1.1, 100000.0
+    assert r['tmin'] == pytest.approx(4.0)
+    assert r['vs2m'] == pytest.approx(3.0 * 4.87 / m_.log(67.8 * 10 - 5.42)
+                                      * 0.5)
+    assert r['srad'] == pytest.approx(135.0) and r['eto'] == pytest.approx(2.4)
+    assert r['th'] == pytest.approx(10.0)
+    assert r['sph'] == pytest.approx(0.622 * ea / (p / 1000 - 0.378 * ea))
+    # B42 = 41 days x 2.0 (one climatology day missing -> skipped, like
+    # ImageCollection.sum); pr = PRATE_G x B42
+    assert r['pr'] == pytest.approx(0.03 * 41 * 2.0)
+    # tmax = mean URMA pixel-centre longitude + 1: 'a' has 4 pixels, its
+    # cells' centroid is their mean centre (to ~1e-6 deg)
+    for rid, geom in zip(['a', 'c', 'e'], [urma_ll[0], urma_ll[2],
+                                           urma_ll[4]]):
+        t = df[df['OWEN_ID'] == rid]['tmax'].iloc[0]
+        assert t == pytest.approx(geom.centroid.x + 1.0, abs=1e-5)
+
+
+def test_extract_urma_cfs_local_engine_quota_and_errors(monkeypatch, capsys):
+    import importlib
+    fc = _fake_local(monkeypatch)
+    ex = importlib.import_module('resdlem_force.extract')
+    seen = []
+    monkeypatch.setattr(ex, 'check_quota', lambda rd, config, rate=None:
+                        seen.append((rd, rate)) or {**_STATUS,
+                                                    'estimated_eecu_h': 0.1})
+    gdf, _, _ = _two_geom_inputs()
+    cfg = RunConfig(project='x', n_workers=1, eecu_s_per_reservoir_day_cfs=0.005)
+    fc.extract_urma_cfs(gdf, id_col='OWEN_ID', config=cfg,
+                        members=[f'ens{i:02d}' for i in range(1, 9)],
+                        start='2026-12-01', end='2026-12-07')
+    assert seen == [(3 * 7, 0.005)]              # reservoirs x days only
+    assert 'reservoir-days (0.005 EECU-s each)' in capsys.readouterr().out
+    with pytest.raises(ValueError, match="engine must be"):
+        fc.extract_urma_cfs(gdf, id_col='OWEN_ID', config=cfg,
+                            members=['ens01'], engine='cloud')
+    with pytest.raises(ValueError, match='cfs must be > 0'):
+        RunConfig(project='x', eecu_s_per_reservoir_day_cfs=0)
+    # met only: no PRISM cells needed
+    met = fc.extract_urma_cfs(gdf.drop(columns='prism_cells'),
+                              id_col='OWEN_ID', config=RunConfig(
+                                  project='x', n_workers=1,
+                                  check_quota=False),
+                              members=['ens01'], precip=False,
+                              prism_cells_col=None, end='2026-12-03')
+    assert 'pr' not in met.columns and len(met) == 3 * 3
+
+
+def test_extract_cfs_gridmet_local_engine_fake_ee(monkeypatch):
+    """getRegion engine: pixel centres of the gridMET cells, mean per
+    reservoir, missing variable-dates empty."""
+    import resdlem_force.cfs_gridmet as cg
+    import resdlem_force.urma_cfs_local as lc
+    import resdlem_force.ee_utils as eu
+    _stub_ee(monkeypatch)
+    monkeypatch.setattr(cg, 'init_ee', lambda *a, **k: None)
+    monkeypatch.setattr(eu, 'init_ee', lambda *a, **k: None)
+    gm = _prism_grid()               # any EPSG:4269/4326-like grid will do
+    monkeypatch.setattr(cg.grids, 'grid_from_ee', lambda s, cfg: gm)
+    base = [f'202612{d:02d}' for d in range(3, 31)]
+    eto = [f'202612{d:02d}' for d in range(4, 32)]
+    monkeypatch.setattr(cg, '_available_dates', lambda cfg: {
+        o: set(eto if o == 'eto' else base) for o in cg.VARIABLES})
+    seen = []
+
+    def fake_pull(job):
+        seen.append(job)
+        times = [lc._millis(lc._lab_date(lab)) for lab in job['labels']]
+        bands = [f'{o}_{m}' for o in cg.VARIABLES for m in job['members']]
+        rows = [['id', 'longitude', 'latitude', 'time'] + bands]
+        for x, y in job['pts']:
+            for lab, t in zip(job['labels'], times):
+                rows.append(['i', x, y, t] + [
+                    (x if b.startswith('tmax') else 2.0)
+                    if b.rsplit('_', 1)[0] in job['present'][lab]
+                    else lc.NODATA for b in bands])
+        return ('ok', job['id'], rows, {'kind': job['kind'], 'seconds': 0.0, 'points': len(job['pts']), 'splits': 0})
+    monkeypatch.setattr(cg, 'run_jobs',
+                        lambda fn, jobs, cfg: (fake_pull(j) for j in jobs))
+    gdf, _, _ = _two_geom_inputs()
+    gdf = gdf.drop(columns='urma_cells').set_geometry('prism_cells')
+    cfg = RunConfig(project='x', n_workers=1, check_quota=False)
+    df = cg.extract_cfs_gridmet(gdf, id_col='OWEN_ID', config=cfg,
+                                members=['ens01', 'ens48'],
+                                gridmet_cells_col='prism_cells')
+    assert list(df.columns) == ['OWEN_ID'] + cg.GRIDMET_COLS_AFTER_ID
+    assert len(df) == 3 * 2 * 29
+    d3, d31 = df[df['date'] == '20261203'], df[df['date'] == '20261231']
+    assert d3['eto'].isna().all() and (d3['srad'] == 2.0).all()
+    assert d31['eto'].notna().all() and d31['tmax'].isna().all()
+    # 'a' has 2 x 2 cells: tmax = mean of its 4 pixel-centre longitudes
+    a = df[(df['OWEN_ID'] == 'a') & (df['date'] == '20261210')]
+    geom = gdf.set_index('OWEN_ID').loc['a', 'prism_cells']
+    assert a['tmax'].iloc[0] == pytest.approx(geom.centroid.x, abs=1e-6)
+    assert {tuple(j['members']) for j in seen} == {('ens01', 'ens48')}

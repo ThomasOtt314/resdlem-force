@@ -43,9 +43,10 @@ PRISM_CLIMO_ID = ('projects/climate-engine-pro/assets/mm-dd-climatologies/'
 # 'day01'..'day28', property 'day'), bands ens01-ens48. Only the newest
 # forecast is stored. Units: tmmx / tmmn K, vs m/s (10 m), srad W/m2,
 # eto mm, sph kg/kg, vpd kPa, pr mm (image 'units' property, checked
-# 2026-12-03). The eto images are dated one day later than the others
-# (eto 12-04..12-31, the rest 12-03..12-30 on 2026-12-03); variables are
-# matched by date, as in the earlier DLEM pipeline.
+# 2026-12-03). The collections are not all updated at the same time, so
+# for a while their dates can differ by a day (2026-12-03 morning: eto one
+# day ahead of the rest; later that day: vpd one day behind the rest);
+# variables are matched by date, as in the earlier DLEM pipeline.
 CFS_GRIDMET_ROOT = 'projects/climate-engine/cfsv2/forecast'
 CFS_GRIDMET_MEMBERS = tuple(f'ens{i:02d}' for i in range(1, 49))
 # RTMA-gridMET bias, one image per calendar month (property 'month' 1-12),
@@ -63,6 +64,10 @@ GRID_REFERENCE = {
     # gridMET 4 km: the RTMA-gridMET bias collection (static, same grid as
     # the CFS-gridMET forecast images; checked 2026-12-03)
     'gridmet': (CFS_GRIDMET_BIAS_ID, 'tmmx', None),
+    # extract_urma_cfs local engine: the CFS anomaly grid (0.94 deg,
+    # EPSG:4326) and the PRISM 4 km climatology grid
+    'cfs': (f'{CFS_ANOM_ROOT}/ens01', 'TMAX', None),
+    'prism4k_climo': (PRISM_CLIMO_ID, 'ppt', None),
 }
 
 # Property name used for the reservoir ID inside Earth Engine requests.
@@ -154,17 +159,26 @@ class RunConfig:
                            Multi-day runs cost less per day (0.0102 was
                            measured 2026-10-15 with 5-day blocks), so for
                            long back-fills this overestimates.
-    eecu_s_per_reservoir_member_day_cfs : extract_urma_cfs cost estimate,
-                           EECU-s per reservoir x member x forecast day.
+    eecu_s_per_reservoir_day_cfs : extract_urma_cfs cost estimate (local
+                           engine, the default), EECU-s per reservoir x
+                           forecast day (the members add little: the
+                           anomalies are read once per CFS cell). Default
+                           0.004: the climatology pull measured ~0.0021
+                           (2026-12-03, 3 chunks of 1000 reservoirs), plus
+                           room for the anomaly and PRISM pulls.
+    eecu_s_per_reservoir_member_day_cfs : extract_urma_cfs cost estimate
+                           for engine='ee' (the 1.1-1.2 engine), EECU-s per
+                           reservoir x member x forecast day.
                            Default 0.012 = measured 0.00985 (2026-12-01,
                            met + PRISM-CFS precip, 5-day blocks, 5 chunks),
                            rounded up. A full run of all 43,276 reservoirs
                            x 16 members x 42 days measured ~80 EECU-h.
     eecu_s_per_reservoir_member_day_cfs_gridmet : extract_cfs_gridmet
                            cost estimate, EECU-s per reservoir x member x
-                           forecast day. NOT MEASURED: the default 0.012 is
-                           extract_urma_cfs's rate, used until a measurement
-                           exists.
+                           forecast day. Default 0.0003: getRegion (the
+                           local engine) measured 0.00013 and reduceRegions
+                           (engine='ee') 0.00023 (2026-12-03, 3 chunks of
+                           1000 reservoirs, 8 members, 10 days).
     quota_fraction       : stop if the estimate exceeds this fraction of the
                            remaining quota (1.0 = all of it).
     """
@@ -180,8 +194,9 @@ class RunConfig:
     download_timeout_secs: float = 600.0
     check_quota: bool = True
     eecu_s_per_reservoir_day: float = 0.03
+    eecu_s_per_reservoir_day_cfs: float = 0.004
     eecu_s_per_reservoir_member_day_cfs: float = 0.012
-    eecu_s_per_reservoir_member_day_cfs_gridmet: float = 0.012
+    eecu_s_per_reservoir_member_day_cfs_gridmet: float = 0.0003
     quota_fraction: float = 1.0
 
     def __post_init__(self):
@@ -193,6 +208,7 @@ class RunConfig:
             if int(getattr(self, name)) < 1:
                 raise ValueError(f'{name} must be >= 1')
         for name in ('eecu_s_per_reservoir_day',
+                     'eecu_s_per_reservoir_day_cfs',
                      'eecu_s_per_reservoir_member_day_cfs',
                      'eecu_s_per_reservoir_member_day_cfs_gridmet'):
             if getattr(self, name) <= 0:

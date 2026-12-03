@@ -81,8 +81,9 @@ Settings passed to every function as `config`. Only `project` is required; the r
 | `download_timeout_secs` | timeout for each data download | `600.0` |
 | `check_quota` | before extracting, estimate the run's compute and stop if it is more than the project's remaining monthly Earth Engine quota | `True` |
 | `eecu_s_per_reservoir_day` | `extract_urma` cost per reservoir-day used for that estimate (EECU-seconds; measured 0.024 for a one-day update, less per day for multi-day runs) | `0.03` |
-| `eecu_s_per_reservoir_member_day_cfs` | `extract_urma_cfs` cost per reservoir × member × forecast day (EECU-seconds; measured 0.0099) | `0.012` |
-| `eecu_s_per_reservoir_member_day_cfs_gridmet` | `extract_cfs_gridmet` cost per reservoir × member × forecast day (EECU-seconds; not measured yet, uses the `extract_urma_cfs` rate) | `0.012` |
+| `eecu_s_per_reservoir_day_cfs` | `extract_urma_cfs` cost per reservoir × forecast day (EECU-seconds; members add little; measured ~0.002) | `0.004` |
+| `eecu_s_per_reservoir_member_day_cfs` | `extract_urma_cfs` with `engine='ee'`: cost per reservoir × member × forecast day (measured 0.0099) | `0.012` |
+| `eecu_s_per_reservoir_member_day_cfs_gridmet` | `extract_cfs_gridmet` cost per reservoir × member × forecast day (EECU-seconds; measured 0.00013) | `0.0003` |
 | `quota_fraction` | stop if the estimate is more than this fraction of the remaining quota | `1.0` |
 | `base_url` | Earth Engine endpoint; `None` = the standard endpoint | high-volume endpoint |
 
@@ -231,7 +232,8 @@ URMA and PRISM cells in, the 42-day CFSv2 forecast out: met variables bias-corre
 | `start`, `end` | optional: only the run's forecast days from `start` to `end` (both included, `'YYYY-MM-DD'`); default all 42. `pr` does not depend on the range |
 | `members` | optional: members to extract; default all 16 (`ens01`–`ens16`). Ensemble statistics can be added: `ens_mean`, `ens_median`, `ens_min`, `ens_max`, `ens_p10`, `ens_p25`, `ens_p75`, `ens_p90` |
 | `precip` | optional: `False` skips precipitation (no `pr`, no `prism_cells` column needed); default `True` |
-| `allow_partial` | optional: as in `extract_urma` |
+| `engine` | optional: `'local'` (default) reads the stored climatologies and CFS anomalies and applies the correction locally; `'ee'` computes it in Earth Engine (versions 1.1–1.2). Same values; `'local'` uses about 30× less Earth Engine compute |
+| `allow_partial` | optional: as in `extract_urma` (`engine='ee'` only) |
 
 #### Output
 
@@ -288,6 +290,8 @@ The CFS anomaly of each member and day (forecast vs the CFS reforecast climatolo
 4. `vpd` and `sph`: calculated from the corrected temperatures, vapor pressure and pressure.
 5. `pr`: CFS daily share (`PRATE_G`) × the PRISM 4 km climatology summed over the run's 42 days (`prism_cfs`).
 
+With `engine='local'` (the default) the same calculation is done on your computer: the URMA climatology is read at the centre of every URMA pixel of the reservoir's cells, the PRISM 4 km climatology at every PRISM 800 m pixel, and the CFS anomalies once per 0.94° cell (all members together), with Earth Engine `getRegion`. Each pixel is corrected, then averaged over the reservoir's pixels (wind direction: median), exactly as Earth Engine reduces the corrected image. Nothing is written to disk. A full run of 44,000 reservoirs × 16 members × 28 days measured about 1.7 EECU-h, against about 56 EECU-h computed in Earth Engine. The two engines give the same values, except `th` of very large reservoirs (more than ~100 URMA cells): the local engine takes the exact median of the pixels, while Earth Engine's median reducer is approximate for that many values (checked 2026-12-03: 3 of 2,000 reservoirs, all over 100 cells, differed by up to 1.1°).
+
 Ensemble statistics (`ens_p10` etc.) are statistics of the 16 member anomalies, applied like a member. For `tmax`, `tmin`, `srad`, `eto`, `etr`, `pres`, `vs2m` and `pr` that equals the statistic of the corrected members. `vpd` and `sph` of a statistic are calculated from the statistic of their inputs, which come from different members, so they are not exactly the statistic of the members' `vpd` / `sph`.
 
 ---
@@ -308,7 +312,8 @@ gridMET cells in, the CFSv2 forecast on the gridMET 4 km grid out, with the RTMA
 | `start`, `end` | optional: forecast dates from `start` to `end` (both included, `'YYYY-MM-DD'`); default every stored date |
 | `members` | optional: members to extract; default all 48 (`ens01`–`ens48`) |
 | `gridmet_cells_col` | optional: name of the cells column; default `gridmet_cells` |
-| `allow_partial` | optional: as in `extract_urma` |
+| `engine` | optional: `'local'` (default) reads the corrected forecast at the centre of every gridMET pixel of the cells with `getRegion` and averages locally; `'ee'` averages with `reduceRegions` in Earth Engine (1.2.0). Same values; `'local'` uses about half the compute |
+| `allow_partial` | optional: as in `extract_urma` (`engine='ee'` only) |
 
 #### Output
 
@@ -328,7 +333,7 @@ A pandas DataFrame, one row per reservoir, member and forecast date.
 | `sph` | specific humidity | kg/kg |
 | `processed_date` | date the rows were produced, `YYYY-MM-DD` |  |
 
-There is no `etr`, wind direction or pressure forecast. The `eto` images are dated one day later than the other variables, so on the first date `eto` is empty and on the last date only `eto` has a value.
+There is no `etr`, wind direction or pressure forecast. The variable collections are not all updated at the same time, so for part of a day their dates can be a day apart. Variables are matched by date, so on the first or last date some variables can be empty (the run logs which).
 
 #### Example
 

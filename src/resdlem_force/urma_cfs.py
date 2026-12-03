@@ -173,12 +173,11 @@ def _forecast_blocks(labels, n):
     return [labels[k:k + n] for k in range(0, len(labels), n)]
 
 
-def _prepare_forecast(data, *, id_col, urma_col, prism_col, urma_crs,
-                      prism_crs, init_date, members, precip, config,
-                      start=None, end=None):
-    g = _geometries(data, id_col=id_col, urma_col=urma_col,
-                    prism_col=prism_col, urma_crs=urma_crs,
-                    prism_crs=prism_crs, config=config, precip=precip)
+def _plan_days(init_date, members, precip, config, start, end):
+    """The run, each member's stored forecast days within start..end
+    ({member: {label: lead_day}}), the run's 42 month-days and the wanted
+    labels. Raises on a missing PRISM climatology month-day (precip) or
+    when nothing is left."""
     init, days, climo_ids = _run_info(init_date, members, precip, config)
     run_labels, run_mds = run_month_days(init)
     if precip:
@@ -205,7 +204,17 @@ def _prepare_forecast(data, *, id_col, urma_col, prism_col, urma_crs,
             log.warning('%s run %s: %d of %d requested forecast days not '
                         'stored (e.g. %s); only the stored days are returned',
                         m, init, len(absent), len(wanted), absent[:5])
+    return init, days, run_mds, wanted
 
+
+def _prepare_forecast(data, *, id_col, urma_col, prism_col, urma_crs,
+                      prism_crs, init_date, members, precip, config,
+                      start=None, end=None):
+    g = _geometries(data, id_col=id_col, urma_col=urma_col,
+                    prism_col=prism_col, urma_crs=urma_crs,
+                    prism_crs=prism_crs, config=config, precip=precip)
+    init, days, run_mds, _wanted = _plan_days(init_date, members, precip,
+                                              config, start, end)
     jobs = []
     for m in members:
         for labels in _forecast_blocks(days[m], config.days_per_request):
@@ -321,7 +330,7 @@ def extract_urma_cfs(data, *, id_col: str, config: RunConfig,
                          urma_cells_col: str = 'urma_cells',
                          prism_cells_col: str | None = 'prism_cells',
                          urma_crs=None, prism_crs=None, precip: bool = True,
-                         allow_partial: bool = False):
+                         allow_partial: bool = False, engine: str = 'local'):
     """URMA/PRISM bias-corrected CFSv2 forecast for each reservoir, as a
     pandas DataFrame: one row per reservoir x member x forecast day, sorted
     by id, member, date. Columns: id, init_date ('YYYYMMDD', the CFS run),
@@ -354,10 +363,19 @@ def extract_urma_cfs(data, *, id_col: str, config: RunConfig,
                          if that climatology is missing any of those
                          month-days. False -> no pr column, prism_cells_col
                          not needed.
-    allow_partial      : as in extract_urma.
+    allow_partial      : as in extract_urma (engine='ee' only; the local
+                         engine either completes or raises).
+    engine             : 'local' (default): read the stored climatologies
+                         and CFS anomalies from Earth Engine and apply the
+                         correction here (urma_cfs_local; same values,
+                         ~30x less EECU, measured 2026-12-03). 'ee': compute
+                         the corrected forecast in Earth Engine (the 1.1-1.2
+                         engine).
 
-    The quota check (config.check_quota) counts reservoir x member x day
-    at config.eecu_s_per_reservoir_member_day_cfs EECU-s each.
+    The quota check (config.check_quota) counts reservoir x forecast day at
+    config.eecu_s_per_reservoir_day_cfs EECU-s each (engine='local'), or
+    reservoir x member x day at config.eecu_s_per_reservoir_member_day_cfs
+    (engine='ee').
     """
     members = list(dict.fromkeys(members))          # drop repeats, keep order
     allowed = CFS_MEMBERS + CFS_STATS
@@ -365,6 +383,14 @@ def extract_urma_cfs(data, *, id_col: str, config: RunConfig,
     if unknown or not members:
         raise ValueError(f'members must be from {list(allowed)}, got '
                          f'{unknown or members}')
+    if engine == 'local':
+        return _extract_local(data, id_col=id_col, config=config,
+                              init_date=init_date, start=start, end=end,
+                              members=members, urma_col=urma_cells_col,
+                              prism_col=prism_cells_col, urma_crs=urma_crs,
+                              prism_crs=prism_crs, precip=precip)
+    if engine != 'ee':
+        raise ValueError(f"engine must be 'local' or 'ee', got {engine!r}")
     init, jobs, _excluded = _prepare_forecast(
         data, id_col=id_col, urma_col=urma_cells_col,
         prism_col=prism_cells_col, urma_crs=urma_crs, prism_crs=prism_crs,
@@ -393,6 +419,50 @@ def extract_urma_cfs(data, *, id_col: str, config: RunConfig,
     if not frames:
         raise RuntimeError('no jobs succeeded')
     out = _finalize_forecast(pl.concat(frames), id_col, precip)
+    return _to_pandas(out.sort([id_col, 'member', 'date']))
+
+
+def _extract_local(data, *, id_col, config, init_date, start, end, members,
+                   urma_col, prism_col, urma_crs, prism_crs, precip):
+    from .extract import _PRISM, _URMA, _normalize_input
+    from .geometry import ids_as_str
+    from . import urma_cfs_local
+    if precip and not prism_col:
+        raise ValueError('precip=True needs prism_cells_col (PRISM 800 m '
+                         'cells from select_prism_cells); or precip=False')
+    t, ucrs, pcrs = _normalize_input(
+        data, id_col=id_col, urma_col=urma_col,
+        prism_col=prism_col if precip else None,
+        urma_crs=urma_crs, prism_crs=prism_crs)
+    ids_as_str(t, id_col)                         # unique, non-null IDs
+    has = ~t[_URMA].is_null().to_numpy()
+    excluded = t.filter(~pl.Series(has))[id_col].to_list()
+    if excluded:
+        log.warning('%d reservoirs have no URMA cell geometry and are '
+                    'excluded: %s', len(excluded), excluded[:20])
+    t = t.filter(pl.Series(has))
+    if t.height == 0:
+        raise ValueError('no reservoirs to extract (none have URMA cell '
+                         'geometry)')
+    if precip:
+        null = t.filter(pl.col(_PRISM).is_null())[id_col].to_list()
+        if null:
+            raise ValueError(f'{len(null)} reservoirs have no {prism_col!r} '
+                             f'geometry, e.g. {null[:10]}')
+    from .ee_utils import init_ee
+    init_ee(config.project, config.base_url)
+    init, days, run_mds, wanted = _plan_days(init_date, members, precip,
+                                             config, start, end)
+    _quota_gate([{'cells': list(range(t.height)), 'labels': wanted}], config,
+                rate=config.eecu_s_per_reservoir_day_cfs,
+                unit='reservoir-days')
+    log.info('cfs forecast: run %s, %d members, %d days, %d reservoirs%s',
+             init, len(members), len(wanted), t.height,
+             '' if precip else ' (precip OFF)')
+    out = urma_cfs_local.run_local(
+        t, id_col, ucrs, pcrs, init=init, days=days, run_mds=run_mds,
+        wanted=wanted, members=members, precip=precip, config=config)
+    out = _finalize_forecast(out, id_col, precip)
     return _to_pandas(out.sort([id_col, 'member', 'date']))
 
 
