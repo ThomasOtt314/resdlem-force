@@ -48,3 +48,14 @@ def normalize_dates(dates=None, start=None, end=None) -> list[dt.date]:
 def label(d: dt.date) -> str:
     """Date label used by every collection's system:index: 'YYYYMMDD'."""
     return d.strftime('%Y%m%d')
+
+
+def select_range(labels, start=None, end=None) -> list[str]:
+    """The 'YYYYMMDD' labels within start..end (both INCLUSIVE, either may be
+    None = open), sorted."""
+    s = label(to_date(start)) if start is not None else None
+    e = label(to_date(end)) if end is not None else None
+    if s and e and e < s:
+        raise ValueError(f'end {e} is before start {s}')
+    return sorted(x for x in labels
+                  if (s is None or x >= s) and (e is None or x <= e))

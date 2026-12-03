@@ -37,6 +37,21 @@ URMA_CLIMO_ID = 'projects/climate-engine-pro/assets/mm-dd-climatologies/urma-cli
 PRISM_CLIMO_ID = ('projects/climate-engine-pro/assets/mm-dd-climatologies/'
                   'prism4km-climos')
 
+# CFS-gridMET forecast (extract_cfs_gridmet): ready-made daily forecasts on
+# the gridMET 4 km grid (EPSG:4326, 1/24 deg), one collection per variable
+# (<root>/<variable>), one image per forecast date (system:index
+# 'day01'..'day28', property 'day'), bands ens01-ens48. Only the newest
+# forecast is stored. Units: tmmx / tmmn K, vs m/s (10 m), srad W/m2,
+# eto mm, sph kg/kg, vpd kPa, pr mm (image 'units' property, checked
+# 2026-12-03). The eto images are dated one day later than the others
+# (eto 12-04..12-31, the rest 12-03..12-30 on 2026-12-03); variables are
+# matched by date, as in the earlier DLEM pipeline.
+CFS_GRIDMET_ROOT = 'projects/climate-engine/cfsv2/forecast'
+CFS_GRIDMET_MEMBERS = tuple(f'ens{i:02d}' for i in range(1, 49))
+# RTMA-gridMET bias, one image per calendar month (property 'month' 1-12),
+# bands vs, sph, srad, etr, eto, tmmx, tmmn; gridMET 4 km grid.
+CFS_GRIDMET_BIAS_ID = 'projects/bor-evap/assets/rtma_gridmet_bias/v1_1/monthly'
+
 HIGH_VOLUME_URL = 'https://earthengine-highvolume.googleapis.com'
 
 # The ONLY source of grid information (resdlem_force.grids): the reference
@@ -45,6 +60,9 @@ HIGH_VOLUME_URL = 'https://earthengine-highvolume.googleapis.com'
 GRID_REFERENCE = {
     'urma': (URMA_ID, 'TMAX', 2026),
     'prism800': (PRISM_800_ID, 'ppt', None),
+    # gridMET 4 km: the RTMA-gridMET bias collection (static, same grid as
+    # the CFS-gridMET forecast images; checked 2026-12-03)
+    'gridmet': (CFS_GRIDMET_BIAS_ID, 'tmmx', None),
 }
 
 # Property name used for the reservoir ID inside Earth Engine requests.
@@ -128,9 +146,25 @@ class RunConfig:
                            and stop if it exceeds the project's remaining
                            monthly Earth Engine quota (needs
                            google-cloud-monitoring).
-    eecu_s_per_reservoir_day : cost estimate used by that check. Default
-                           0.012 = measured ~0.0102 (2026-10-15, URMA met +
-                           PRISM precip, 5-day blocks), rounded up.
+    eecu_s_per_reservoir_day : extract_urma cost estimate used by that
+                           check, EECU-s per reservoir-day. Default 0.03 =
+                           a one-day update measured 0.024 (2026-12-01, URMA
+                           met + PRISM 800 m precip, 5 chunks spread over
+                           CONUS, location-ordered chunks), rounded up.
+                           Multi-day runs cost less per day (0.0102 was
+                           measured 2026-10-15 with 5-day blocks), so for
+                           long back-fills this overestimates.
+    eecu_s_per_reservoir_member_day_cfs : extract_urma_cfs cost estimate,
+                           EECU-s per reservoir x member x forecast day.
+                           Default 0.012 = measured 0.00985 (2026-12-01,
+                           met + PRISM-CFS precip, 5-day blocks, 5 chunks),
+                           rounded up. A full run of all 43,276 reservoirs
+                           x 16 members x 42 days measured ~80 EECU-h.
+    eecu_s_per_reservoir_member_day_cfs_gridmet : extract_cfs_gridmet
+                           cost estimate, EECU-s per reservoir x member x
+                           forecast day. NOT MEASURED: the default 0.012 is
+                           extract_urma_cfs's rate, used until a measurement
+                           exists.
     quota_fraction       : stop if the estimate exceeds this fraction of the
                            remaining quota (1.0 = all of it).
     """
@@ -145,7 +179,9 @@ class RunConfig:
     retry_wait_secs: float = 10.0
     download_timeout_secs: float = 600.0
     check_quota: bool = True
-    eecu_s_per_reservoir_day: float = 0.012
+    eecu_s_per_reservoir_day: float = 0.03
+    eecu_s_per_reservoir_member_day_cfs: float = 0.012
+    eecu_s_per_reservoir_member_day_cfs_gridmet: float = 0.012
     quota_fraction: float = 1.0
 
     def __post_init__(self):
@@ -156,7 +192,10 @@ class RunConfig:
                      'max_request_bytes'):
             if int(getattr(self, name)) < 1:
                 raise ValueError(f'{name} must be >= 1')
-        if self.eecu_s_per_reservoir_day <= 0:
-            raise ValueError('eecu_s_per_reservoir_day must be > 0')
+        for name in ('eecu_s_per_reservoir_day',
+                     'eecu_s_per_reservoir_member_day_cfs',
+                     'eecu_s_per_reservoir_member_day_cfs_gridmet'):
+            if getattr(self, name) <= 0:
+                raise ValueError(f'{name} must be > 0')
         if not 0 < self.quota_fraction <= 1:
             raise ValueError('quota_fraction must be in (0, 1]')

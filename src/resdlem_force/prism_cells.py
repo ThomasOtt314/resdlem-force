@@ -40,10 +40,16 @@ PRISM_SOURCES = {name: (coll, band) for name, coll, band in PRECIP_SOURCES
 N_COL = 'N_CELLS'
 
 
+# Grids whose cells are chosen with this rule: PRISM 800 m (precip) and
+# gridMET 4 km (select_gridmet_cells, CFS-gridMET forecast).
+AREA_RULE_SOURCES = sorted(PRISM_SOURCES) + ['gridmet']
+
+
 def grid_from_ee(source: str, config: RunConfig) -> grid_cells.Grid:
-    """PRISM 800 m grid from its reference image (resdlem_force.grids)."""
-    if source not in PRISM_SOURCES:
-        raise ValueError(f'source must be one of {sorted(PRISM_SOURCES)}, '
+    """PRISM 800 m / gridMET 4 km grid from its reference image
+    (resdlem_force.grids)."""
+    if source not in AREA_RULE_SOURCES:
+        raise ValueError(f'source must be one of {AREA_RULE_SOURCES}, '
                          f'got {source!r}')
     return grids.grid_from_ee(source, config)
 
@@ -51,7 +57,7 @@ def grid_from_ee(source: str, config: RunConfig) -> grid_cells.Grid:
 def cells_for(gs, points_wgs84, grid):
     """(polygons in grid CRS, n_cells, single_cell) for a GeometrySet."""
     geoms, n, single = grid_cells.build(gs, points_wgs84, grid)
-    log.debug('PRISM cells (largest overlap until the polygon area is '
+    log.debug('cells (largest overlap until the polygon area is '
              'reached): %d reservoirs, %d single cells, median %d, max %d '
              'cells', len(n), int(single.sum()), int(np.median(n)),
              int(n.max()))

@@ -52,8 +52,10 @@ See `scripts/` folder for full examples.
 | [`RunConfig`](#runconfig) | settings for a run: Earth Engine project, workers, quota check etc. |
 | [`select_urma_cells`](#select_urma_cells) | reservoir polygons → URMA 2.5 km cells (met variables) |
 | [`select_prism_cells`](#select_prism_cells) | reservoir polygons → PRISM 800 m cells (precipitation) |
+| [`select_gridmet_cells`](#select_gridmet_cells) | reservoir polygons → gridMET 4 km cells (CFS-gridMET forecast) |
 | [`extract_urma`](#extract-forcing-data) | URMA and PRISM cells → daily forcing data (pandas DataFrame) |
 | [`extract_urma_cfs`](#extract-urma-cfs-forecast) | URMA and PRISM cells → 42-day CFS forecast bias-corrected to URMA (`urma_cfs`) and PRISM precipitation (`prism_cfs`), 16 members and ensemble statistics (pandas DataFrame) |
+| [`extract_cfs_gridmet`](#extract-cfs-gridmet-forecast) | gridMET cells → 28-day CFS-gridMET forecast with the RTMA-gridMET bias correction, 48 members (pandas DataFrame) |
 | [`plot_cells`](#plot_cells) | maps of a reservoir and its selected cells |
 
 ---
@@ -80,6 +82,7 @@ Settings passed to every function as `config`. Only `project` is required; the r
 | `check_quota` | before extracting, estimate the run's compute and stop if it is more than the project's remaining monthly Earth Engine quota | `True` |
 | `eecu_s_per_reservoir_day` | `extract_urma` cost per reservoir-day used for that estimate (EECU-seconds; measured 0.024 for a one-day update, less per day for multi-day runs) | `0.03` |
 | `eecu_s_per_reservoir_member_day_cfs` | `extract_urma_cfs` cost per reservoir × member × forecast day (EECU-seconds; measured 0.0099) | `0.012` |
+| `eecu_s_per_reservoir_member_day_cfs_gridmet` | `extract_cfs_gridmet` cost per reservoir × member × forecast day (EECU-seconds; not measured yet, uses the `extract_urma_cfs` rate) | `0.012` |
 | `quota_fraction` | stop if the estimate is more than this fraction of the remaining quota | `1.0` |
 | `base_url` | Earth Engine endpoint; `None` = the standard endpoint | high-volume endpoint |
 
@@ -203,6 +206,14 @@ A pandas DataFrame, one row per reservoir and day.
 
 ---
 
+### select_gridmet_cells
+
+`resdlem_force.select_gridmet_cells(geometry, id_col, config, ...)`
+
+Reservoir polygons in, the gridMET 4 km cells used by `extract_cfs_gridmet` out. Same inputs, output and selection rule as [`select_prism_cells`](#select_prism_cells), on the gridMET 4 km grid (1/24°, EPSG:4326).
+
+---
+
 ### Extract URMA-CFS Forecast
 
 `resdlem_force.extract_urma_cfs(table, id_col, config, init_date=None, ...)`
@@ -217,6 +228,7 @@ URMA and PRISM cells in, the 42-day CFSv2 forecast out: met variables bias-corre
 | `id_col` | name of the unique reservoir ID column |
 | `config` | `resdlem_force.RunConfig(project='your-ee-project')` |
 | `init_date` | optional: the CFS run (`'YYYY-MM-DD'`); default the newest run. Older runs only keep some of their days |
+| `start`, `end` | optional: only the run's forecast days from `start` to `end` (both included, `'YYYY-MM-DD'`); default all 42. `pr` does not depend on the range |
 | `members` | optional: members to extract; default all 16 (`ens01`–`ens16`). Ensemble statistics can be added: `ens_mean`, `ens_median`, `ens_min`, `ens_max`, `ens_p10`, `ens_p25`, `ens_p75`, `ens_p90` |
 | `precip` | optional: `False` skips precipitation (no `pr`, no `prism_cells` column needed); default `True` |
 | `allow_partial` | optional: as in `extract_urma` |
@@ -257,6 +269,13 @@ if __name__ == '__main__':
     members = [f'ens{i:02d}' for i in range(1, 17)] + ['ens_mean', 'ens_p10', 'ens_p90']
     df = resdlem_force.extract_urma_cfs(table, id_col='ID', config=cfg,
                                         members=members)
+
+    # only the next 30 days, one member
+    import datetime as dt
+    today = dt.date.today()
+    df30 = resdlem_force.extract_urma_cfs(table, id_col='ID', config=cfg,
+                                          members=['ens01'], start=today,
+                                          end=today + dt.timedelta(days=29))
 ```
 
 #### How the forecast is built
@@ -270,6 +289,74 @@ The CFS anomaly of each member and day (forecast vs the CFS reforecast climatolo
 5. `pr`: CFS daily share (`PRATE_G`) × the PRISM 4 km climatology summed over the run's 42 days (`prism_cfs`).
 
 Ensemble statistics (`ens_p10` etc.) are statistics of the 16 member anomalies, applied like a member. For `tmax`, `tmin`, `srad`, `eto`, `etr`, `pres`, `vs2m` and `pr` that equals the statistic of the corrected members. `vpd` and `sph` of a statistic are calculated from the statistic of their inputs, which come from different members, so they are not exactly the statistic of the members' `vpd` / `sph`.
+
+---
+
+### Extract CFS-gridMET Forecast
+
+`resdlem_force.extract_cfs_gridmet(table, id_col, config, start=None, end=None, ...)`
+
+gridMET cells in, the CFSv2 forecast on the gridMET 4 km grid out, with the RTMA-gridMET monthly bias correction, for each of the 48 ensemble members. The forecast is read ready-made (no anomaly or climatology); only the newest forecast (28 days) is stored.
+
+#### Inputs
+
+| argument | description |
+| --- | --- |
+| `table` | the ID column and `gridmet_cells` (from `select_gridmet_cells`) |
+| `id_col` | name of the unique reservoir ID column |
+| `config` | `resdlem_force.RunConfig(project='your-ee-project')` |
+| `start`, `end` | optional: forecast dates from `start` to `end` (both included, `'YYYY-MM-DD'`); default every stored date |
+| `members` | optional: members to extract; default all 48 (`ens01`–`ens48`) |
+| `gridmet_cells_col` | optional: name of the cells column; default `gridmet_cells` |
+| `allow_partial` | optional: as in `extract_urma` |
+
+#### Output
+
+A pandas DataFrame, one row per reservoir, member and forecast date.
+
+| column | description | units |
+| --- | --- | --- |
+| ID (id\_col) | your reservoir ID, as text |  |
+| `member` | `ens01` … `ens48` |  |
+| `date` | forecast date, `YYYYMMDD` |  |
+| `pr` | precipitation | mm |
+| `tmax`, `tmin` | maximum / minimum temperature | °C |
+| `vpd` | vapor pressure deficit | kPa |
+| `vs2m` | wind speed at 2 m | m/s |
+| `srad` | shortwave radiation | W/m² |
+| `eto` | grass reference ET | mm |
+| `sph` | specific humidity | kg/kg |
+| `processed_date` | date the rows were produced, `YYYY-MM-DD` |  |
+
+There is no `etr`, wind direction or pressure forecast. The `eto` images are dated one day later than the other variables, so on the first date `eto` is empty and on the last date only `eto` has a value.
+
+#### Example
+
+```python
+import datetime as dt
+import geopandas as gpd
+import resdlem_force
+
+if __name__ == '__main__':
+    cfg = resdlem_force.RunConfig(project='your-ee-project')
+    res = gpd.read_file('reservoirs.gpkg')
+
+    cells = resdlem_force.select_gridmet_cells(res, id_col='ID', config=cfg)
+    table = cells[['ID', 'geometry']].rename_geometry('gridmet_cells')
+
+    today = dt.date.today()
+    df = resdlem_force.extract_cfs_gridmet(table, id_col='ID', config=cfg,
+                                           members=['ens01'], start=today,
+                                           end=today + dt.timedelta(days=13))
+```
+
+#### How the forecast is built
+
+For each variable and date, the forecast image of that date is read and the RTMA-gridMET bias of the date's month is applied, then averaged over the reservoir's cells:
+
+1. `tmax`, `tmin`: forecast + bias, Kelvin → °C.
+2. `vs2m`, `srad`, `eto`, `sph`: forecast × bias (wind then adjusted from 10 m to 2 m).
+3. `vpd`, `pr`: as stored, no bias correction.
 
 ---
 
@@ -322,6 +409,8 @@ All read from Google Earth Engine.
 | CFSv2 anomalies | `projects/climate-engine-pro/assets/ce-cfsv2-anomaly/ens01` … `ens16` | CFS forecast |
 | URMA climatology | `projects/climate-engine-pro/assets/mm-dd-climatologies/urma-climos` | CFS forecast, all variables except `pr` |
 | PRISM 4 km climatology | `projects/climate-engine-pro/assets/mm-dd-climatologies/prism4km-climos` | CFS forecast `pr` |
+| CFS-gridMET forecast | `projects/climate-engine/cfsv2/forecast/<variable>` (`pr`, `tmmx`, `tmmn`, `vpd`, `vs`, `srad`, `eto`, `sph`) | CFS-gridMET forecast |
+| RTMA-gridMET monthly bias | `projects/bor-evap/assets/rtma_gridmet_bias/v1_1/monthly` | CFS-gridMET bias correction; gridMET grid for `select_gridmet_cells` |
 
 ## License
 

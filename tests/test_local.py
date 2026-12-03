@@ -359,8 +359,11 @@ def test_select_urma_cells_output(tmp_path, monkeypatch, kind):
     assert by_id['b']['WATER_MASK'] == 0 and by_id['b']['geometry'] is None
     assert by_id['a']['ELEV_M'] == 100.0 and by_id['a']['N_CELLS'] == 1
     orig = dict(zip(src['OWEN_ID'], src.geometry))
-    assert by_id['a']['geometry'].normalize().equals_exact(
-        orig['a'].normalize(), tolerance=1e-3)
+    # same square within 1 mm (CRS units); compared by distance, not vertex
+    # by vertex: a round trip through EPSG:4326 can move a corner by ~1e-7,
+    # which can change the vertex normalize() starts from (seen with
+    # pyproj 3.7.2)
+    assert by_id['a']['geometry'].hausdorff_distance(orig['a']) < 1e-3
 
 
 def test_select_urma_cells_flag_column_and_errors(tmp_path, monkeypatch):
@@ -1735,3 +1738,232 @@ def test_spatial_order_groups_neighbours():
     # identical locations: ties broken by id; missing geometry goes last
     same = spatial_order(['b', 'a', 'c'], [Point(0, 0), Point(0, 0), None])
     assert same == ['a', 'b', 'c']
+
+
+def test_cfs_quota_check_uses_its_own_rate(monkeypatch, capsys):
+    import importlib
+    fc = _fake_forecast(monkeypatch)
+    ex = importlib.import_module('resdlem_force.extract')
+    seen = []
+
+    def fake_check(rd, config, rate=None):
+        seen.append((rd, rate))
+        return {**_STATUS, 'estimated_eecu_h': 0.1, 'allowed_eecu_h': 985.0}
+    monkeypatch.setattr(ex, 'check_quota', fake_check)
+    gdf, _, _ = _two_geom_inputs()
+    cfg = RunConfig(project='x', n_workers=1,
+                    eecu_s_per_reservoir_member_day_cfs=0.02)
+    fc.extract_urma_cfs(gdf, id_col='OWEN_ID', config=cfg,
+                        members=['ens01', 'ens02'])
+    assert seen == [(3 * 2 * 42, 0.02)]       # reservoirs x members x days
+    assert 'reservoir-member-days (0.02 EECU-s each)' in capsys.readouterr().out
+    with pytest.raises(ValueError, match='cfs must be > 0'):
+        RunConfig(project='x', eecu_s_per_reservoir_member_day_cfs=0)
+
+
+# --- date range for the forecasts ------------------------------------------------
+def test_select_range():
+    from resdlem_force.dates import select_range
+    labs = ['20261203', '20261201', '20261202', '20261204']
+    assert select_range(labs) == sorted(labs)
+    assert select_range(labs, '2026-12-02', '20261203') == ['20261202',
+                                                            '20261203']
+    assert select_range(labs, start='2026-12-03') == ['20261203', '20261204']
+    assert select_range(labs, end='2026-12-01') == ['20261201']
+    assert select_range(labs, '2027-01-01') == []
+    with pytest.raises(ValueError, match='before start'):
+        select_range(labs, '2026-12-04', '2026-12-01')
+
+
+def test_extract_urma_cfs_start_end(monkeypatch, capsys):
+    import importlib
+    fc = _fake_forecast(monkeypatch)
+    gdf, _, _ = _two_geom_inputs()
+    cfg = RunConfig(project='x', n_workers=1, check_quota=False)
+    df = fc.extract_urma_cfs(gdf, id_col='OWEN_ID', config=cfg,
+                             members=['ens01'], start='2026-12-05',
+                             end='2026-12-14')
+    assert sorted(set(df['date'])) == [f'202612{d:02d}' for d in range(5, 15)]
+    assert sorted(set(df['lead_day'])) == list(range(5, 15))
+    assert len(df) == 3 * 10
+    # open start: from the run's first day
+    df = fc.extract_urma_cfs(gdf, id_col='OWEN_ID', config=cfg,
+                             members=['ens01'], end='20261202')
+    assert sorted(set(df['date'])) == ['20261201', '20261202']
+    with pytest.raises(ValueError, match='no forecast day of run'):
+        fc.extract_urma_cfs(gdf, id_col='OWEN_ID', config=cfg,
+                            members=['ens01'], start='2027-03-01')
+    # the quota check counts only the kept days
+    ex = importlib.import_module('resdlem_force.extract')
+    seen = []
+    monkeypatch.setattr(ex, 'check_quota', lambda rd, config, rate=None:
+                        seen.append(rd) or {**_STATUS,
+                                            'estimated_eecu_h': 0.1})
+    fc.extract_urma_cfs(gdf, id_col='OWEN_ID', config=RunConfig(
+        project='x', n_workers=1), members=['ens01', 'ens02'],
+        start='2026-12-01', end='2026-12-03')
+    assert seen == [3 * 2 * 3]
+
+
+# --- CFS-gridMET forecast -------------------------------------------------------
+def test_cfs_gridmet_corrections():
+    import resdlem_force.cfs_gridmet as cg
+    bias = _FakeBandImg({'tmmx': 1.3, 'tmmn': -0.7, 'vs': 0.9, 'srad': 1.1,
+                         'eto': 0.8, 'sph': 1.05})
+    v = lambda x: _FakeBandImg({'ens01': x})
+    assert cg.corrected(v(290.0), bias, 'tmax')._v() == pytest.approx(
+        290.0 + 1.3 - 273.15)
+    assert cg.corrected(v(270.0), bias, 'tmin')._v() == pytest.approx(
+        270.0 - 0.7 - 273.15)
+    assert cg.corrected(v(4.0), bias, 'vs2m')._v() == pytest.approx(
+        4.0 * 0.9 * 4.87 / math.log(67.8 * 10 - 5.42))
+    assert cg.corrected(v(150.0), bias, 'srad')._v() == pytest.approx(165.0)
+    assert cg.corrected(v(2.0), bias, 'eto')._v() == pytest.approx(1.6)
+    assert cg.corrected(v(0.004), bias, 'sph')._v() == pytest.approx(0.0042)
+    # vpd and pr are returned as stored (same object, no bias)
+    for out in ('vpd', 'pr'):
+        img = v(1.234)
+        assert cg.corrected(img, bias, out) is img
+    assert list(cg.VARIABLES) == ['pr', 'tmax', 'tmin', 'vpd', 'vs2m',
+                                  'srad', 'eto', 'sph']
+
+
+def test_cfs_gridmet_long_frame_missing_variable():
+    import resdlem_force.cfs_gridmet as cg
+    from resdlem_force.config import ID_PROP
+    job = {'labels': ['20261203', '20261204'], 'members': ['ens01', 'ens02'],
+           'present': {'20261203': [o for o in cg.VARIABLES if o != 'eto'],
+                       '20261204': list(cg.VARIABLES)}}
+    cols = {ID_PROP: ['r1', 'r2']}
+    val = 0.0
+    for lab in job['labels']:
+        for out in job['present'][lab]:
+            for m in job['members']:
+                val += 1
+                cols[cg._band(lab, out, m)] = [val, val + 0.5]
+    out = cg._long_frame(pl.DataFrame(cols), job)
+    assert out.height == 2 * 2 * 2
+    assert out.columns == [ID_PROP, 'member', 'date'] + list(cg.VARIABLES)
+    first = out.filter(pl.col('date') == '20261203')
+    assert first['eto'].is_null().all() and not first['tmax'].is_null().any()
+    row = out.filter((pl.col(ID_PROP) == 'r2') & (pl.col('member') == 'ens02')
+                     & (pl.col('date') == '20261204'))
+    assert row['sph'][0] == cols[cg._band('20261204', 'sph', 'ens02')][1]
+
+
+def _fake_gridmet(monkeypatch, avail=None):
+    """extract_cfs_gridmet with Earth Engine replaced."""
+    import resdlem_force.cfs_gridmet as cg
+    from resdlem_force.config import ID_PROP
+    _stub_ee(monkeypatch)
+    import resdlem_force.ee_utils as eu
+    monkeypatch.setattr(cg, 'init_ee', lambda *a, **k: None)
+    monkeypatch.setattr(eu, 'init_ee', lambda *a, **k: None)
+    base = [f'202612{d:02d}' for d in range(3, 31)]           # 12-03..12-30
+    eto = [f'202612{d:02d}' for d in range(4, 32)]            # 12-04..12-31
+    avail = avail or {o: set(eto if o == 'eto' else base) for o in cg.VARIABLES}
+    monkeypatch.setattr(cg, '_available_dates', lambda cfg: avail)
+    calls = []
+
+    def chunk(job, ids):
+        calls.append(job)
+        cols = {ID_PROP: list(ids)}
+        for lab in job['labels']:
+            for out in job['present'][lab]:
+                for m in job['members']:
+                    cols[cg._band(lab, out, m)] = [1.5] * len(ids)
+        return cg._long_frame(pl.DataFrame(cols), job)
+    monkeypatch.setattr(cg, '_gridmet_chunk', chunk)
+    cg._calls = calls
+    return cg
+
+
+def test_extract_cfs_gridmet_end_to_end_fake_ee(monkeypatch):
+    import pandas as pd
+    cg = _fake_gridmet(monkeypatch)
+    gdf, _, _ = _two_geom_inputs()            # 3 reservoirs with cells
+    cfg = RunConfig(project='x', n_workers=1, check_quota=False)
+    df = cg.extract_cfs_gridmet(gdf, id_col='OWEN_ID', config=cfg,
+                                members=['ens01', 'ens48'],
+                                gridmet_cells_col='urma_cells')
+    assert isinstance(df, pd.DataFrame)
+    assert list(df.columns) == ['OWEN_ID'] + cg.GRIDMET_COLS_AFTER_ID
+    # all stored dates (union 12-03..12-31) x 2 members x 3 reservoirs
+    assert len(df) == 3 * 2 * 29
+    assert set(df['member']) == {'ens01', 'ens48'}
+    d3, d31 = df[df['date'] == '20261203'], df[df['date'] == '20261231']
+    assert d3['eto'].isna().all() and d3['tmax'].notna().all()
+    assert d31['eto'].notna().all() and d31['tmax'].isna().all()
+    assert list(zip(df['OWEN_ID'], df['member'], df['date'])) == sorted(
+        zip(df['OWEN_ID'], df['member'], df['date']))
+    # date range
+    df = cg.extract_cfs_gridmet(gdf, id_col='OWEN_ID', config=cfg,
+                                members=['ens05'], start='2026-12-10',
+                                end='2026-12-12',
+                                gridmet_cells_col='urma_cells')
+    assert sorted(set(df['date'])) == ['20261210', '20261211', '20261212']
+    assert not df.drop(columns=[]).isna().any().any()
+    with pytest.raises(ValueError, match='no forecast date within'):
+        cg.extract_cfs_gridmet(gdf, id_col='OWEN_ID', config=cfg,
+                               members=['ens01'], start='2027-02-01',
+                               gridmet_cells_col='urma_cells')
+
+
+def test_cfs_gridmet_members_and_requests(monkeypatch):
+    cg = _fake_gridmet(monkeypatch)
+    gdf, _, _ = _two_geom_inputs()
+    cfg = RunConfig(project='x', n_workers=1, check_quota=False,
+                    days_per_request=5)
+    with pytest.raises(ValueError, match='ens01-ens48'):
+        cg.extract_cfs_gridmet(gdf, id_col='OWEN_ID', config=cfg,
+                               members=['ens49'],
+                               gridmet_cells_col='urma_cells')
+    with pytest.raises(ValueError, match='ens01-ens48'):
+        cg.extract_cfs_gridmet(gdf, id_col='OWEN_ID', config=cfg,
+                               members=['ens_mean'],
+                               gridmet_cells_col='urma_cells')
+    cg._calls.clear()
+    df = cg.extract_cfs_gridmet(gdf, id_col='OWEN_ID', config=cfg,
+                                start='2026-12-03', end='2026-12-12',
+                                gridmet_cells_col='urma_cells')
+    assert set(df['member']) == {f'ens{i:02d}' for i in range(1, 49)}
+    assert len(df) == 3 * 48 * 10
+    # 48 members in groups of 8 x 2 blocks of 5 days x 1 chunk
+    assert len(cg._calls) == 6 * 2
+    assert {len(j['members']) for j in cg._calls} == {cg.MEMBERS_PER_REQUEST}
+
+
+def test_cfs_gridmet_quota_counts_members(monkeypatch, capsys):
+    import importlib
+    cg = _fake_gridmet(monkeypatch)
+    ex = importlib.import_module('resdlem_force.extract')
+    seen = []
+
+    def fake_check(rd, config, rate=None):
+        seen.append((rd, rate))
+        return {**_STATUS, 'estimated_eecu_h': 0.1}
+    monkeypatch.setattr(ex, 'check_quota', fake_check)
+    gdf, _, _ = _two_geom_inputs()
+    cfg = RunConfig(project='x', n_workers=1,
+                    eecu_s_per_reservoir_member_day_cfs_gridmet=0.03)
+    cg.extract_cfs_gridmet(gdf, id_col='OWEN_ID', config=cfg,
+                           members=[f'ens{i:02d}' for i in range(1, 11)],
+                           start='2026-12-03', end='2026-12-09',
+                           gridmet_cells_col='urma_cells')
+    assert seen == [(3 * 10 * 7, 0.03)]       # reservoirs x members x days
+    assert 'reservoir-member-days (0.03 EECU-s each)' in capsys.readouterr().out
+    with pytest.raises(ValueError, match='gridmet must be > 0'):
+        RunConfig(project='x', eecu_s_per_reservoir_member_day_cfs_gridmet=0)
+
+
+def test_gridmet_cell_selection_uses_gridmet_grid(monkeypatch):
+    import resdlem_force.prism_cells as pc
+    seen = []
+    monkeypatch.setattr(pc.grids, 'grid_from_ee',
+                        lambda source, cfg: seen.append(source) or _prism_grid())
+    pc.grid_from_ee('gridmet', RunConfig(project='x'))
+    assert seen == ['gridmet']
+    with pytest.raises(ValueError, match='source must be one of'):
+        pc.grid_from_ee('urma', RunConfig(project='x'))
+    from resdlem_force.config import GRID_REFERENCE, CFS_GRIDMET_BIAS_ID
+    assert GRID_REFERENCE['gridmet'] == (CFS_GRIDMET_BIAS_ID, 'tmmx', None)

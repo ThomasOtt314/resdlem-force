@@ -136,19 +136,21 @@ def estimate_eecu_hours(reservoir_days: int,
     return reservoir_days * eecu_s_per_reservoir_day / 3600
 
 
-def check_quota(reservoir_days: int, config, status: dict | None = None
-                ) -> dict:
+def check_quota(reservoir_days: int, config, status: dict | None = None,
+                rate: float | None = None) -> dict:
     """Stop (QuotaExceededError) if the estimated run cost is larger than
     config.quota_fraction x the remaining monthly quota. Returns the numbers
-    used for the decision."""
-    est = estimate_eecu_hours(reservoir_days, config.eecu_s_per_reservoir_day)
+    used for the decision. rate: EECU-s per reservoir-day (default
+    config.eecu_s_per_reservoir_day; extract_urma_cfs passes its own)."""
+    rate = config.eecu_s_per_reservoir_day if rate is None else rate
+    est = estimate_eecu_hours(reservoir_days, rate)
     st = status if status is not None else quota_status(config.project)
     allowed = st['remaining_eecu_h'] * config.quota_fraction
     info = {**st, 'reservoir_days': reservoir_days,
             'estimated_eecu_h': est, 'allowed_eecu_h': allowed}
     log.info('quota: estimated %.2f EECU-h for %d reservoir-days '
              '(%.4f EECU-s each); remaining %.2f of %.2f EECU-h this month',
-             est, reservoir_days, config.eecu_s_per_reservoir_day,
+             est, reservoir_days, rate,
              st['remaining_eecu_h'], st['limit_eecu_h'])
     if est > allowed:
         raise QuotaExceededError(

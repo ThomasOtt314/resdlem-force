@@ -178,3 +178,18 @@ def prism_cells(geometry, *, id_col: str, config: RunConfig, layer=None,
     add = cells.select(pl.col(id_col), pl.col('n_cells').alias(N_COL),
                        pl.col('cell_geometry'))
     return _assemble(gdf, id_col, add, 'PRISM cell')
+
+
+def gridmet_cells(geometry, *, id_col: str, config: RunConfig, layer=None,
+                  sample=None, sample_seed=1):
+    from .prism_cells import _select_frame
+    gdf = _input(geometry, layer=layer)
+    gdf = _checked(gdf, id_col=id_col, new_cols=(N_COL,), sample=sample,
+                   sample_seed=sample_seed)
+    log.info('select_gridmet_cells: processing %d geometries', len(gdf))
+    cells = _select_frame(_native(gdf, id_col), id_col=id_col,
+                          crs=gdf.crs.to_wkt(), config=config,
+                          source='gridmet')
+    add = cells.select(pl.col(id_col), pl.col('n_cells').alias(N_COL),
+                       pl.col('cell_geometry'))
+    return _assemble(gdf, id_col, add, 'gridMET cell')

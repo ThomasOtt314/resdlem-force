@@ -522,10 +522,13 @@ def _finalize(df: pl.DataFrame, plan: Plan) -> pl.DataFrame:
 
 
 def _reservoir_days(jobs):
-    return sum(len(j['cells']) * len(j['labels']) for j in jobs)
+    """reservoir x day (x member: a job of several members, 'members',
+    counts each; extract_urma_cfs jobs have one 'member')."""
+    return sum(len(j['cells']) * len(j['labels']) * len(j.get('members') or [1])
+               for j in jobs)
 
 
-def _quota_gate(jobs, config):
+def _quota_gate(jobs, config, rate=None, unit='reservoir-days'):
     """Print the remaining monthly quota and this run's estimated cost, and
     stop (QuotaExceededError) if the estimate is larger than what is left.
     If the quota cannot be read, or anything else goes wrong while checking,
@@ -534,7 +537,8 @@ def _quota_gate(jobs, config):
         return
     reservoir_days = _reservoir_days(jobs)
     try:
-        info = check_quota(reservoir_days, config)
+        info = (check_quota(reservoir_days, config) if rate is None
+                else check_quota(reservoir_days, config, rate=rate))
     except QuotaExceededError as e:
         print(f'QUOTA: {e}')
         raise
@@ -543,8 +547,9 @@ def _quota_gate(jobs, config):
               f'{e}); continuing without the check.')
         return
     print(f"QUOTA: estimated {info['estimated_eecu_h']:,.2f} EECU-h for "
-          f"{reservoir_days:,} reservoir-days "
-          f"({config.eecu_s_per_reservoir_day} EECU-s each); "
+          f"{reservoir_days:,} {unit} "
+          f"({config.eecu_s_per_reservoir_day if rate is None else rate} "
+          f"EECU-s each); "
           f"{info['remaining_eecu_h']:,.1f} of {info['limit_eecu_h']:,.0f} "
           f"EECU-h left this month -> OK")
 

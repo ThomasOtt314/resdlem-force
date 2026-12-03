@@ -59,7 +59,7 @@ import polars as pl
 from .config import (CFS_ANOM_ROOT, CFS_LEAD_DAYS, CFS_MEMBERS, CFS_STATS,
                      ID_PROP,
                      PRISM_CLIMO_ID, URMA_CLIMO_ID, RunConfig)
-from .dates import label, to_date
+from .dates import label, select_range, to_date
 from .ee_utils import Progress, download_csv, get_info, run_jobs, solve_split
 from . import grids
 from .extract import (_fc, _geometries, _precip_long, _quota_gate,
@@ -174,7 +174,8 @@ def _forecast_blocks(labels, n):
 
 
 def _prepare_forecast(data, *, id_col, urma_col, prism_col, urma_crs,
-                      prism_crs, init_date, members, precip, config):
+                      prism_crs, init_date, members, precip, config,
+                      start=None, end=None):
     g = _geometries(data, id_col=id_col, urma_col=urma_col,
                     prism_col=prism_col, urma_crs=urma_crs,
                     prism_crs=prism_crs, config=config, precip=precip)
@@ -189,14 +190,21 @@ def _prepare_forecast(data, *, id_col, urma_col, prism_col, urma_crs,
                 f'{init} ({missing[:10]}{" ..." if len(missing) > 10 else ""}),'
                 ' so pr cannot be computed. Use precip=False to extract met '
                 'only.')
+    wanted = select_range(run_labels, start, end)
+    if not wanted:
+        raise ValueError(f'no forecast day of run {init} '
+                         f'({run_labels[0]}..{run_labels[-1]}) is within '
+                         f'start={start} .. end={end}')
     for m in members:
+        days[m] = {lab: v for lab, v in days[m].items() if lab in wanted}
         if not days[m]:
-            raise RuntimeError(f'{m}: no anomaly images for init_date {init}')
-        absent = [lab for lab in run_labels if lab not in days[m]]
+            raise RuntimeError(f'{m}: no anomaly images for init_date {init} '
+                               f'within {wanted[0]}..{wanted[-1]}')
+        absent = [lab for lab in wanted if lab not in days[m]]
         if absent:
-            log.warning('%s run %s: %d of %d forecast days not stored '
-                        '(e.g. %s); only the stored days are returned', m,
-                        init, len(absent), CFS_LEAD_DAYS, absent[:5])
+            log.warning('%s run %s: %d of %d requested forecast days not '
+                        'stored (e.g. %s); only the stored days are returned',
+                        m, init, len(absent), len(wanted), absent[:5])
 
     jobs = []
     for m in members:
@@ -308,7 +316,8 @@ def _finalize_forecast(df: pl.DataFrame, id_col: str, precip: bool):
 
 
 def extract_urma_cfs(data, *, id_col: str, config: RunConfig,
-                         init_date=None, members=CFS_MEMBERS,
+                         init_date=None, start=None, end=None,
+                         members=CFS_MEMBERS,
                          urma_cells_col: str = 'urma_cells',
                          prism_cells_col: str | None = 'prism_cells',
                          urma_crs=None, prism_crs=None, precip: bool = True,
@@ -326,6 +335,13 @@ def extract_urma_cfs(data, *, id_col: str, config: RunConfig,
                          None (default) = the newest run. Older runs keep
                          only some forecast days; those that are stored
                          are returned (logged).
+    start, end         : keep only the run's forecast days from start to end
+                         (both INCLUSIVE; 'YYYY-MM-DD' / 'YYYYMMDD' /
+                         datetime.date). None (default) = from the run's
+                         first / to its last day. Only the kept days are
+                         extracted (and counted by the quota check); pr's
+                         B42 is still the sum over the run's full 42 days,
+                         so pr does not depend on the range.
     members            : members to extract (default all 16, ens01-ens16).
                          Ensemble statistics can be requested too, alone
                          or with members: 'ens_mean', 'ens_median',
@@ -340,7 +356,8 @@ def extract_urma_cfs(data, *, id_col: str, config: RunConfig,
                          not needed.
     allow_partial      : as in extract_urma.
 
-    The quota check (config.check_quota) counts reservoir x member x day.
+    The quota check (config.check_quota) counts reservoir x member x day
+    at config.eecu_s_per_reservoir_member_day_cfs EECU-s each.
     """
     members = list(dict.fromkeys(members))          # drop repeats, keep order
     allowed = CFS_MEMBERS + CFS_STATS
@@ -351,8 +368,10 @@ def extract_urma_cfs(data, *, id_col: str, config: RunConfig,
     init, jobs, _excluded = _prepare_forecast(
         data, id_col=id_col, urma_col=urma_cells_col,
         prism_col=prism_cells_col, urma_crs=urma_crs, prism_crs=prism_crs,
-        init_date=init_date, members=members, precip=precip, config=config)
-    _quota_gate(jobs, config)
+        init_date=init_date, members=members, precip=precip, config=config,
+        start=start, end=end)
+    _quota_gate(jobs, config, rate=config.eecu_s_per_reservoir_member_day_cfs,
+                unit='reservoir-member-days')
     frames, failed_jobs, failed = [], [], []
     prog = Progress(len(jobs), 'cfs forecast')
     for status, name, k, payload, _, bad in run_jobs(_forecast_job, jobs,
