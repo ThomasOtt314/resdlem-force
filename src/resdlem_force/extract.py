@@ -612,7 +612,7 @@ def extract_urma(data, *, id_col: str, config: RunConfig, dates=None,
                  start=None, end=None, urma_cells_col: str = 'urma_cells',
                  prism_cells_col: str | None = 'prism_cells',
                  urma_crs=None, prism_crs=None, precip: bool = True,
-                 allow_partial: bool = False):
+                 allow_partial: bool = False, engine: str = 'local'):
     """Extract the URMA forcing variables (+ precip) and return them as a
     pandas DataFrame, one row per reservoir and day, sorted by id and date.
     What to do with it (write parquet, load to a database, ...) is up to the
@@ -621,6 +621,13 @@ def extract_urma(data, *, id_col: str, config: RunConfig, dates=None,
     allow_partial      : False (default) -> any failure raises after the
                          run; True -> failures logged, successful rows
                          returned.
+    engine             : 'local' (default): read the stored URMA / PRISM
+                         values at every pixel of the cells with getRegion
+                         and compute the derived bands, means and the precip
+                         fallback here (urma_local; same values, ~37 % less
+                         EECU and about half the time over 30 days, about
+                         the same for one day, measured 2026-12-03). 'ee':
+                         reduceRegions in Earth Engine (1.0-1.3).
 
     Before any data request, if config.check_quota, the remaining monthly
     quota and the run's estimated cost (reservoir-days x
@@ -631,6 +638,15 @@ def extract_urma(data, *, id_col: str, config: RunConfig, dates=None,
     Holds every row in memory (all reservoirs: ~1.4 million rows per month
     of dates). For long periods call it per year or month.
     """
+    if engine == 'local':
+        return _extract_local(data, id_col=id_col, config=config,
+                              dates=dates, start=start, end=end,
+                              urma_col=urma_cells_col,
+                              prism_col=prism_cells_col, urma_crs=urma_crs,
+                              prism_crs=prism_crs, precip=precip,
+                              allow_partial=allow_partial)
+    if engine != 'ee':
+        raise ValueError(f"engine must be 'local' or 'ee', got {engine!r}")
     plan = _prepare(data, id_col=id_col, urma_col=urma_cells_col,
                     prism_col=prism_cells_col, urma_crs=urma_crs,
                     prism_crs=prism_crs, dates=dates, start=start, end=end,
@@ -655,6 +671,41 @@ def extract_urma(data, *, id_col: str, config: RunConfig, dates=None,
         raise RuntimeError('no jobs succeeded')
     out = _finalize(pl.concat(frames), plan)
     return _to_pandas(out.sort([plan.id_col, 'date']))
+
+
+def _extract_local(data, *, id_col, config, dates, start, end, urma_col,
+                   prism_col, urma_crs, prism_crs, precip, allow_partial):
+    from . import urma_local
+    date_list = normalize_dates(dates, start, end)
+    labels = [label(d) for d in date_list]
+    if precip and not prism_col:
+        raise ValueError('precip=True needs prism_cells_col (PRISM 800 m '
+                         'cells from select_prism_cells); or precip=False')
+    t, ucrs, pcrs = _normalize_input(
+        data, id_col=id_col, urma_col=urma_col,
+        prism_col=prism_col if precip else None,
+        urma_crs=urma_crs, prism_crs=prism_crs)
+    ids_as_str(t, id_col)
+    has = ~t[_URMA].is_null().to_numpy()
+    excluded = t.filter(~pl.Series(has))[id_col].to_list()
+    if excluded:
+        log.warning('%d reservoirs have no URMA cell geometry and are '
+                    'excluded: %s', len(excluded), excluded[:20])
+    t = t.filter(pl.Series(has))
+    if t.height == 0:
+        raise ValueError('no reservoirs to extract (none have URMA cell '
+                         'geometry)')
+    if precip:
+        null = t.filter(pl.col(_PRISM).is_null())[id_col].to_list()
+        if null:
+            raise ValueError(f'{len(null)} reservoirs have no {prism_col!r} '
+                             f'geometry, e.g. {null[:10]}')
+    _quota_gate([{'cells': list(range(t.height)), 'labels': labels}], config)
+    out, _missing = urma_local.run_local(
+        t, id_col, ucrs, pcrs, labels=labels, precip=precip, config=config,
+        allow_partial=allow_partial)
+    plan = Plan(id_col, [], excluded, precip)
+    return _to_pandas(_finalize(out, plan).sort([id_col, 'date']))
 
 
 extract_urma.__doc__ = extract_urma.__doc__.format(data=_DATA_DOC)

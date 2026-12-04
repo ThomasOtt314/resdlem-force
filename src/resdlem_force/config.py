@@ -68,6 +68,8 @@ GRID_REFERENCE = {
     # EPSG:4326) and the PRISM 4 km climatology grid
     'cfs': (f'{CFS_ANOM_ROOT}/ens01', 'TMAX', None),
     'prism4k_climo': (PRISM_CLIMO_ID, 'ppt', None),
+    # extract_urma local engine: the PRISM 4 km daily grid (precip fallback)
+    'prism4k': (PRISM_4K_ID, 'ppt', None),
 }
 
 # Property name used for the reservoir ID inside Earth Engine requests.

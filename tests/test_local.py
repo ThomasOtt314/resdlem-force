@@ -1049,6 +1049,10 @@ def _fake_ee_run(monkeypatch, missing_urma=()):
     monkeypatch.setattr(ex, '_reduce_met', met)
     monkeypatch.setattr(ex, '_reduce_precip', precip)
     monkeypatch.setattr(ex, '_prism800_proj', lambda: None)
+    # these tests exercise engine='ee'; the local engine is tested below
+    import functools
+    monkeypatch.setattr(ex, 'extract_urma',
+                        functools.partial(ex.extract_urma, engine='ee'))
     return ex
 
 
@@ -2216,3 +2220,103 @@ def test_extract_cfs_gridmet_local_engine_fake_ee(monkeypatch):
     geom = gdf.set_index('OWEN_ID').loc['a', 'prism_cells']
     assert a['tmax'].iloc[0] == pytest.approx(geom.centroid.x, abs=1e-6)
     assert {tuple(j['members']) for j in seen} == {('ens01', 'ens48')}
+
+
+# --- extract_urma local engine ---------------------------------------------------
+def _fake_urma_local(monkeypatch, urma_days=('20200715', '20200716',
+                                             '20200717')):
+    import importlib
+    import resdlem_force.urma_local as ul
+    import resdlem_force.ee_utils as eu
+    from resdlem_force.grid_cells import Grid
+    ex = _stub_ee(monkeypatch)
+    grids_ = {'urma': _urma_grid(), 'prism800': _prism_grid(),
+              'prism4k': Grid('EPSG:4269', 0.041666666667,
+                              -125.0208333333335, -0.041666666667,
+                              49.9375000000005)}
+    monkeypatch.setattr(ul.grids, 'grid_from_ee', lambda s, cfg: grids_[s])
+    monkeypatch.setattr(ul, 'init_ee', lambda *a, **k: None)
+    monkeypatch.setattr(eu, 'init_ee', lambda *a, **k: None)
+    monkeypatch.setattr(ul, '_availability', lambda labels, precip, cfg: (
+        {'urma': set(urma_days), 'prism800': {'20200715', '20200716'},
+         'prism4k': {'20200715', '20200716', '20200717'}},
+        {d: 'permanent' for d in urma_days}))
+    raw = {'TMIN': 5.0, 'PRES': 100000.0, 'WIND': 3.0, 'SRAD_TCDC': 150.0,
+           'SPFH': 0.006, 'ETo': 2.0, 'ETr': 3.0, 'WDIR': 90.0, 'PCP': 4.0}
+    seen = []
+
+    def fake_pull(job):
+        seen.append(job['kind'])
+        bands = {'urma': ul.RAW + (['PCP'] if job.get('pcp') else []),
+                 'prism800': ['ppt'], 'prism4k': ['ppt']}[job['kind']]
+        rows = [['id', 'longitude', 'latitude', 'time'] + bands]
+        for x, y in job['pts']:
+            for lab in job['labels']:
+                if job['kind'] == 'urma':
+                    vals = [x if b == 'TMAX' else raw[b] for b in bands]
+                elif job['kind'] == 'prism800':
+                    vals = [2.0]
+                else:                       # 4 km: none east of -109.8
+                    vals = [None if x > -109.8 else 3.0]
+                rows.append([lab, x, y, 0] + vals)
+        return ('ok', job['id'], rows, {'kind': job['kind'], 'seconds': 0.0,
+                                        'points': len(job['pts']),
+                                        'splits': 0})
+    monkeypatch.setattr(ul, 'run_jobs',
+                        lambda fn, jobs, cfg: (fake_pull(j) for j in jobs))
+    ul._seen = seen
+    return importlib.import_module('resdlem_force.extract'), ul
+
+
+def test_extract_urma_local_engine_fake_ee(monkeypatch):
+    import math as m_
+    from resdlem_force.config import OUTPUT_COLS_AFTER_ID
+    ex, ul = _fake_urma_local(monkeypatch)
+    gdf, _, urma_ll = _two_geom_inputs()
+    cfg = RunConfig(project='x', n_workers=1, check_quota=False)
+    df = ex.extract_urma(gdf, id_col='OWEN_ID', config=cfg,
+                         start='2020-07-15', end='2020-07-17')
+    assert list(df.columns) == ['OWEN_ID'] + OUTPUT_COLS_AFTER_ID
+    assert len(df) == 3 * 3
+    assert set(df['urma_status']) == {'permanent'}
+    src = {(r.OWEN_ID, r.date): (r.pr_source, r.pr) for r in df.itertuples()}
+    for rid in 'ace':
+        assert src[(rid, '20200715')] == ('prism800', 2.0)
+    # 07-17: no PRISM 800 m image -> 4 km; 'e' has no 4 km value -> URMA PCP
+    assert src[('a', '20200717')] == ('prism4k', 3.0)
+    assert src[('c', '20200717')] == ('prism4k', 3.0)
+    assert src[('e', '20200717')] == ('urma', 4.0)
+    assert ul._seen.count('prism4k') >= 1
+    r = df.iloc[0]
+    q, p = 0.006, 100.0
+    ea = q * p / (0.622 + 0.378 * q)
+    es = lambda t: 0.6108 * m_.exp(17.27 * t / (t + 237.3))
+    assert r['tmin'] == 5.0 and r['th'] == 90.0 and r['sph'] == 0.006
+    assert r['vs2m'] == pytest.approx(3.0 * 4.87 / m_.log(67.8 * 10 - 5.42))
+    assert r['vpd'] == pytest.approx(max((es(r['tmax']) + es(5.0)) / 2 - ea,
+                                         0))
+    # tmax = mean URMA pixel-centre longitude ('a': 4 pixels)
+    a = df[df['OWEN_ID'] == 'a']['tmax'].iloc[0]
+    assert a == pytest.approx(urma_ll[0].centroid.x, abs=1e-5)
+
+
+def test_extract_urma_local_engine_missing_day_and_no_precip(monkeypatch):
+    ex, ul = _fake_urma_local(monkeypatch, urma_days=('20200715',
+                                                     '20200717'))
+    gdf, _, _ = _two_geom_inputs()
+    cfg = RunConfig(project='x', n_workers=1, check_quota=False)
+    with pytest.raises(RuntimeError, match='no URMA image'):
+        ex.extract_urma(gdf, id_col='OWEN_ID', config=cfg,
+                        start='2020-07-15', end='2020-07-17')
+    df = ex.extract_urma(gdf, id_col='OWEN_ID', config=cfg,
+                         start='2020-07-15', end='2020-07-17',
+                         allow_partial=True)
+    assert sorted(set(df['date'])) == ['20200715', '20200717']
+    met = ex.extract_urma(gdf.drop(columns='prism_cells'), id_col='OWEN_ID',
+                          config=cfg, dates='2020-07-15', precip=False,
+                          prism_cells_col=None)
+    assert 'pr' not in met.columns and 'pr_source' not in met.columns
+    assert len(met) == 3
+    with pytest.raises(ValueError, match='engine must be'):
+        ex.extract_urma(gdf, id_col='OWEN_ID', config=cfg,
+                        dates='2020-07-15', engine='x')

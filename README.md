@@ -181,6 +181,7 @@ URMA and PRISM cells in, daily forcing data out.
 | `precip` | optional: `False` skips precipitation (no `pr` / `pr_source`, no `prism_cells` column needed); default `True` |
 | `urma_cells_col`, `prism_cells_col` | optional: other names for the two geometry columns |
 | `allow_partial` | optional: `True` returns the rows that succeeded instead of raising on a failure; default `False` |
+| `engine` | optional: `'local'` (default) reads the stored URMA and PRISM values at every pixel of the cells with Earth Engine `getRegion` and computes the derived variables, the means and the precipitation fallback on your computer; `'ee'` does it in Earth Engine with `reduceRegions` (versions 1.0–1.3). Same values; for a 30-day pull `'local'` used about 37% less Earth Engine compute and half the time (about the same for a single day) |
 
 #### Output
 
@@ -233,7 +234,7 @@ URMA and PRISM cells in, the 42-day CFSv2 forecast out: met variables bias-corre
 | `members` | optional: members to extract; default all 16 (`ens01`–`ens16`). Ensemble statistics can be added: `ens_mean`, `ens_median`, `ens_min`, `ens_max`, `ens_p10`, `ens_p25`, `ens_p75`, `ens_p90` |
 | `precip` | optional: `False` skips precipitation (no `pr`, no `prism_cells` column needed); default `True` |
 | `engine` | optional: `'local'` (default) reads the stored climatologies and CFS anomalies and applies the correction locally; `'ee'` computes it in Earth Engine (versions 1.1–1.2). Same values; `'local'` uses about 30× less Earth Engine compute |
-| `allow_partial` | optional: as in `extract_urma` (`engine='ee'` only) |
+| `allow_partial` | optional: as in `extract_urma` (with `engine='ee'`; the local engine completes or raises) |
 
 #### Output
 
@@ -313,7 +314,7 @@ gridMET cells in, the CFSv2 forecast on the gridMET 4 km grid out, with the RTMA
 | `members` | optional: members to extract; default all 48 (`ens01`–`ens48`) |
 | `gridmet_cells_col` | optional: name of the cells column; default `gridmet_cells` |
 | `engine` | optional: `'local'` (default) reads the corrected forecast at the centre of every gridMET pixel of the cells with `getRegion` and averages locally; `'ee'` averages with `reduceRegions` in Earth Engine (1.2.0). Same values; `'local'` uses about half the compute |
-| `allow_partial` | optional: as in `extract_urma` (`engine='ee'` only) |
+| `allow_partial` | optional: as in `extract_urma` (with `engine='ee'`; the local engine completes or raises) |
 
 #### Output
 
