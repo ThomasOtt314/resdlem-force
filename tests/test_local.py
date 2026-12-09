@@ -324,7 +324,8 @@ def _reservoir_file(tmp_path, kind):
     geoms = [shapely.affinity.translate(SQUARE, base[0] + 5000 * k, base[1])
              for k in range(3)]
     gdf = gpd.GeoDataFrame({'OWEN_ID': ['a', 'b', 'c'], 'SORT_ID': [3, 1, 2],
-                            'NAME': ['x', 'y', 'z'], 'flag': [1, 0, 1]},
+                            # a missing text value: crashed <= 1.4.0
+                            'NAME': ['x', None, 'z'], 'flag': [1, 0, 1]},
                            geometry=geoms, crs='EPSG:5070')
     path = tmp_path / f'res.{kind}'
     if kind == 'gpkg':
@@ -2320,3 +2321,80 @@ def test_extract_urma_local_engine_missing_day_and_no_precip(monkeypatch):
     with pytest.raises(ValueError, match='engine must be'):
         ex.extract_urma(gdf, id_col='OWEN_ID', config=cfg,
                         dates='2020-07-15', engine='x')
+
+
+# --- attribute columns with missing values (bug in <= 1.4.0) ----------------------
+def test_assemble_keeps_attribute_columns_with_missing_values():
+    """Text / category / mixed columns with a missing value used to crash
+    _assemble ("'float' object is not an instance of 'str'") after the whole
+    cell selection had run. The original columns are now kept untouched,
+    dtypes included."""
+    import pandas as pd
+    import geopandas as gpd
+    from shapely.geometry import box
+    from resdlem_force.files import _assemble
+    n = 4
+    gdf = gpd.GeoDataFrame({
+        'ID': ['1', '2', '3', '4'],
+        'txt_nan': ['Lake A', np.nan, 'Lake C', 'Lake D'],
+        'txt_string': pd.array(['a', pd.NA, 'c', 'd'], dtype='string'),
+        'txt_object': pd.Series(['a', np.nan, 'c', 'd'], dtype=object),
+        'cat': pd.Categorical(['x', np.nan, 'y', 'x']),
+        'mixed': pd.Series([1, 'two', np.nan, 4.5], dtype=object),
+        'flt': [1.5, np.nan, 3.0, 4.0],
+        'nint': pd.array([1, pd.NA, 3, 4], dtype='Int64'),
+        'flag': [True, False, True, False],
+        'when': pd.to_datetime(['2020-01-01', None, '2020-01-03',
+                                '2020-01-04']),
+    }, geometry=[box(i, 0, i + 1, 1) for i in range(n)], crs=4326)
+    cells = [box(i, 0, i + 0.5, 0.5) for i in range(n)]
+    add = pl.DataFrame({
+        'ID': ['4', '2', '1', '3'],                  # any order
+        'N_CELLS': [1, 2, 3, None],                  # '3' got no cells
+        'cell_geometry': [shapely.to_wkb(cells[3]), shapely.to_wkb(cells[1]),
+                          shapely.to_wkb(cells[0]), None]})
+    out = _assemble(gdf, 'ID', add, 'test cell')
+    assert list(out.columns) == list(gdf.columns.drop('geometry')) + \
+        ['N_CELLS', 'geometry']
+    for c in gdf.columns.drop('geometry'):            # untouched, dtype too
+        assert out[c].dtype == gdf[c].dtype, c
+        pd.testing.assert_series_equal(out[c], gdf[c], check_names=True)
+    assert out['N_CELLS'].tolist()[:2] == [3, 2] and \
+        out['N_CELLS'].tolist()[3] == 1 and pd.isna(out['N_CELLS'].iloc[2])
+    assert out.geometry.iloc[2] is None
+    assert out.geometry.iloc[0].equals(cells[0])
+    assert out.geometry.iloc[3].equals(cells[3])
+    assert out.crs == gdf.crs
+
+
+def test_assemble_rejects_duplicate_ids():
+    import geopandas as gpd
+    from shapely.geometry import box
+    from resdlem_force.files import _assemble
+    gdf = gpd.GeoDataFrame({'ID': ['1', '1']}, geometry=[box(0, 0, 1, 1)] * 2,
+                           crs=4326)
+    add = pl.DataFrame({'ID': ['1'], 'N_CELLS': [1],
+                        'cell_geometry': [shapely.to_wkb(box(0, 0, 1, 1))]})
+    with pytest.raises(RuntimeError, match='duplicate IDs'):
+        _assemble(gdf, 'ID', add, 'test cell')
+
+
+def test_select_cells_rejects_bad_ids_before_selection(tmp_path, monkeypatch):
+    """Missing / duplicate IDs stop the run BEFORE the cell selection."""
+    import resdlem_force
+    import resdlem_force.files as files
+    called = []
+    monkeypatch.setattr(files, 'select_cells_frame',
+                        lambda *a, **k: called.append(1))
+    src, _ = _reservoir_file(tmp_path, 'gpkg')
+    dup = src.copy()
+    dup.loc[1, 'OWEN_ID'] = 'a'
+    with pytest.raises(ValueError, match='duplicate IDs'):
+        resdlem_force.select_urma_cells(dup, id_col='OWEN_ID',
+                                        config=RunConfig(project='x'))
+    miss = src.copy()
+    miss.loc[1, 'OWEN_ID'] = None
+    with pytest.raises(ValueError, match='missing IDs'):
+        resdlem_force.select_urma_cells(miss, id_col='OWEN_ID',
+                                        config=RunConfig(project='x'))
+    assert called == []

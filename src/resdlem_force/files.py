@@ -55,20 +55,6 @@ def _geopandas():
     return gpd
 
 
-def _attributes_frame(gdf) -> pl.DataFrame:
-    """GeoDataFrame attributes -> polars, column by column (no pyarrow)."""
-    cols = {}
-    for c in gdf.columns:
-        if c == gdf.geometry.name:
-            continue
-        s = gdf[c]
-        if s.dtype == object:
-            cols[c] = pl.Series(c, s.tolist())
-        else:
-            cols[c] = pl.Series(c, s.to_numpy())
-    return pl.DataFrame(cols)
-
-
 def is_geodataframe(obj) -> bool:
     return hasattr(obj, 'geometry') and hasattr(obj, 'crs') and \
         not isinstance(obj, pl.DataFrame)
@@ -93,6 +79,16 @@ def _checked(gdf, *, id_col, new_cols, sample, sample_seed):
         raise ValueError('the reservoir geometry has no CRS')
     if id_col not in gdf.columns:
         raise KeyError(f'ID column {id_col!r} not in {list(gdf.columns)}')
+    # checked here, before the cell selection runs, so a bad ID column
+    # cannot throw a finished selection away
+    if gdf[id_col].isna().any():
+        raise ValueError(f'{int(gdf[id_col].isna().sum())} missing IDs in '
+                         f'{id_col!r}')
+    key = gdf[id_col].astype(str)
+    if key.duplicated().any():
+        dup = key[key.duplicated()].unique().tolist()
+        raise ValueError(f'{len(dup)} duplicate IDs in {id_col!r}, e.g. '
+                         f'{dup[:10]}')
     old = [c for c in new_cols if c in gdf.columns]
     if old:
         log.warning('input already has %s; overwritten', old)
@@ -111,27 +107,35 @@ def _native(gdf, id_col) -> pl.DataFrame:
 
 
 def _assemble(gdf, id_col, add: pl.DataFrame, what: str):
-    """Original rows + the columns of `add` (joined on id_col; its
+    """Original rows + the columns of `add` (matched on id_col; its
     'cell_geometry' is WKB EPSG:4326) -> GeoDataFrame, geometry = the cells
-    in the input CRS."""
+    in the input CRS.
+
+    The original attribute columns are kept as they are, in pandas, with
+    their own dtypes: they are never converted. (Up to 1.4.0 they went
+    through polars, which refused text / category / mixed columns with a
+    missing value -- "'float' object is not an instance of 'str'" -- after
+    the whole cell selection had run.)"""
     gpd = _geopandas()
-    attrs = _attributes_frame(gdf)
-    key = attrs.get_column(id_col).cast(pl.Utf8).alias('_key')
-    out = (attrs.with_columns(key)
-                .join(add.rename({id_col: '_key'}), on='_key', how='left')
-                .drop('_key'))
-    if out.height != len(gdf):
-        raise RuntimeError(f'row count changed in join: {len(gdf)} -> '
-                           f'{out.height} (duplicate IDs?)')
-    wkb = out.get_column('cell_geometry').to_list()
+    key = gdf[id_col].astype(str)
+    if key.duplicated().any():
+        dup = key[key.duplicated()].unique().tolist()
+        raise RuntimeError(f'duplicate IDs in {id_col!r}: {dup[:10]}')
+    ids = add.get_column(id_col).cast(pl.Utf8).to_list()
+    out = gdf.drop(columns=[gdf.geometry.name]).copy()
+    for c in add.columns:
+        if c in (id_col, 'cell_geometry'):
+            continue
+        out[c] = key.map(dict(zip(ids, add.get_column(c).to_list()))).values
+    by_id = dict(zip(ids, add.get_column('cell_geometry').to_list()))
+    wkb = [by_id.get(k) for k in key]
     geoms = np.array([shapely.from_wkb(w) if w is not None else None
                       for w in wkb], dtype=object)
     ok = np.array([g is not None for g in geoms])
     if ok.any():
         geoms[ok] = reproject(geoms[ok], 'EPSG:4326', gdf.crs.to_wkt())
-    check_written_valid(geoms, out[id_col].to_list(), what)
-    return gpd.GeoDataFrame(out.drop('cell_geometry').to_dict(
-        as_series=False), geometry=list(geoms), crs=gdf.crs)
+    check_written_valid(geoms, key.tolist(), what)
+    return gpd.GeoDataFrame(out, geometry=list(geoms), crs=gdf.crs)
 
 
 # ---------------------------------------------------------------------------

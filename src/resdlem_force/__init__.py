@@ -15,7 +15,7 @@ from .quota import (QuotaExceededError, QuotaUnavailableError,
 
 logging.getLogger('resdlem_force').addHandler(logging.NullHandler())
 
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 __all__ = ['RunConfig', 'extract_urma', 'extract_urma_cfs',
            'extract_cfs_gridmet', 'select_urma_cells', 'select_prism_cells',
            'select_gridmet_cells', 'plot_cells',
