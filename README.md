@@ -53,6 +53,7 @@ See `scripts/` folder for full examples.
 | [`select_urma_cells`](#select_urma_cells) | reservoir polygons → URMA 2.5 km cells (met variables) |
 | [`select_prism_cells`](#select_prism_cells) | reservoir polygons → PRISM 800 m cells (precipitation) |
 | [`select_gridmet_cells`](#select_gridmet_cells) | reservoir polygons → gridMET 4 km cells (CFS-gridMET forecast) |
+| [`select_centroids`](#select_centroids) | reservoir polygons → area centroid and internal point of each (no Earth Engine) |
 | [`extract_urma`](#extract-forcing-data) | URMA and PRISM cells → daily forcing data (pandas DataFrame) |
 | [`extract_urma_cfs`](#extract-urma-cfs-forecast) | URMA and PRISM cells → 42-day CFS forecast bias-corrected to URMA (`urma_cfs`) and PRISM precipitation (`prism_cfs`), 16 members and ensemble statistics (pandas DataFrame) |
 | [`extract_cfs_gridmet`](#extract-cfs-gridmet-forecast) | gridMET cells → 28-day CFS-gridMET forecast with the RTMA-gridMET bias correction, 48 members (pandas DataFrame) |
@@ -213,6 +214,51 @@ A pandas DataFrame, one row per reservoir and day.
 `resdlem_force.select_gridmet_cells(geometry, id_col, config, ...)`
 
 Reservoir polygons in, the gridMET 4 km cells used by `extract_cfs_gridmet` out. Same inputs, output and selection rule as [`select_prism_cells`](#select_prism_cells), on the gridMET 4 km grid (1/24°, EPSG:4326).
+
+---
+
+### select_centroids
+
+`resdlem_force.select_centroids(geometry, id_col, method='internal', ...)`
+
+Reservoir polygons in, two points per reservoir out. Runs on your computer; no Earth Engine and no `config` needed.
+
+- **Centroid:** the area centroid of the polygon. For a C- or U-shaped reservoir, or one in several parts, it can fall outside the polygon.
+- **Internal point:** the centroid when it is inside the polygon, otherwise the pole of inaccessibility of the largest part, so it is always inside. It is the point `select_urma_cells` uses.
+
+Both are computed in a projected CRS (yours if it is projected, otherwise EPSG:5070).
+
+#### Inputs
+
+| argument | description |
+| --- | --- |
+| `geometry` | the reservoir polygons: a GeoDataFrame, a `.shp` / `.gpkg` path, or a polars DataFrame with WKB/WKT geometry (then `crs` is required) |
+| `id_col` | name of the unique reservoir ID column |
+| `method` | optional: which point becomes the output geometry: `'internal'` (default), the internal point, or `'standard'`, the area centroid. Both points are returned as columns either way |
+| `layer` | optional: layer of a multi-layer GeoPackage |
+
+#### Output
+
+A GeoDataFrame with every original column unchanged, plus:
+
+| column | description |
+| --- | --- |
+| `CEN_LON`, `CEN_LAT` | area centroid, degrees (EPSG:4326) |
+| `INT_LON`, `INT_LAT` | internal point, degrees (EPSG:4326) |
+| `CEN_INSIDE` | `True` when the centroid is inside the polygon (then both points are the same) |
+| `geometry` | the point chosen by `method`, in the input CRS |
+
+The column names are 10 characters or fewer, so the result can be saved as a shapefile. A polars DataFrame in gives a polars DataFrame out: the ID and the five columns.
+
+#### Example
+
+```python
+import resdlem_force
+
+pts = resdlem_force.select_centroids('reservoirs.gpkg', id_col='ID')
+pts.to_file('reservoir_points.gpkg')
+print(pts[~pts['CEN_INSIDE']])          # reservoirs whose centroid is outside
+```
 
 ---
 

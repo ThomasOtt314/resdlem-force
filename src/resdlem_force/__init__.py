@@ -3,6 +3,7 @@
 import logging
 
 from .cells import select_urma_cells
+from .centroids import select_centroids
 from .config import RunConfig
 from .extract import extract_urma
 from .figures import plot_cells
@@ -15,9 +16,9 @@ from .quota import (QuotaExceededError, QuotaUnavailableError,
 
 logging.getLogger('resdlem_force').addHandler(logging.NullHandler())
 
-__version__ = "1.4.1"
+__version__ = "1.5.0"
 __all__ = ['RunConfig', 'extract_urma', 'extract_urma_cfs',
            'extract_cfs_gridmet', 'select_urma_cells', 'select_prism_cells',
-           'select_gridmet_cells', 'plot_cells',
+           'select_gridmet_cells', 'select_centroids', 'plot_cells',
            'quota_status', 'estimate_eecu_hours', 'QuotaExceededError',
            'QuotaUnavailableError']

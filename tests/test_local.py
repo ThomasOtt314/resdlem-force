@@ -2398,3 +2398,96 @@ def test_select_cells_rejects_bad_ids_before_selection(tmp_path, monkeypatch):
         resdlem_force.select_urma_cells(miss, id_col='OWEN_ID',
                                         config=RunConfig(project='x'))
     assert called == []
+
+
+# --- select_centroids -----------------------------------------------------------------
+def _centroid_inputs():
+    import geopandas as gpd
+    from shapely.geometry import Polygon, box
+    x0, y0 = -2_000_000, 2_000_000                   # EPSG:5070 metres
+    square = box(x0, y0, x0 + 1000, y0 + 1000)
+    # U shape: its area centroid falls in the notch, outside the polygon
+    u = Polygon([(0, 0), (3000, 0), (3000, 3000), (2000, 3000), (2000, 1000),
+                 (1000, 1000), (1000, 3000), (0, 3000)])
+    u = shapely.affinity.translate(u, x0 + 10_000, y0)
+    return gpd.GeoDataFrame({'OWEN_ID': ['sq', 'u'],
+                             'NAME': ['Square', None]},
+                            geometry=[square, u], crs='EPSG:5070')
+
+
+def test_select_centroids_geodataframe():
+    import pyproj
+    import resdlem_force
+    gdf = _centroid_inputs()
+    out = resdlem_force.select_centroids(gdf, id_col='OWEN_ID')
+    assert list(out.columns) == ['OWEN_ID', 'NAME', 'CEN_LON', 'CEN_LAT',
+                                 'INT_LON', 'INT_LAT', 'CEN_INSIDE',
+                                 'geometry']
+    assert out.crs == gdf.crs
+    assert out['NAME'].iloc[0] == 'Square' and pd_isna(out['NAME'].iloc[1])
+    to_ll = pyproj.Transformer.from_crs(5070, 4326, always_xy=True)
+    by = out.set_index('OWEN_ID')
+    # square: centroid inside -> both points the same, = the area centroid
+    c = gdf.geometry.iloc[0].centroid
+    lon, lat = to_ll.transform(c.x, c.y)
+    assert by.loc['sq', 'CEN_INSIDE']
+    assert by.loc['sq', 'CEN_LON'] == pytest.approx(lon, abs=1e-9)
+    assert by.loc['sq', 'INT_LAT'] == pytest.approx(lat, abs=1e-9)
+    # U: centroid outside; the internal point (the output geometry) inside
+    u = gdf.geometry.iloc[1]
+    c = u.centroid
+    lon, lat = to_ll.transform(c.x, c.y)
+    assert not by.loc['u', 'CEN_INSIDE'] and not u.contains(c)
+    assert by.loc['u', 'CEN_LON'] == pytest.approx(lon, abs=1e-9)
+    assert by.loc['u', 'CEN_LAT'] == pytest.approx(lat, abs=1e-9)
+    assert u.contains(by.loc['u', 'geometry'])
+    assert (by.loc['u', 'INT_LON'], by.loc['u', 'INT_LAT']) != \
+        (by.loc['u', 'CEN_LON'], by.loc['u', 'CEN_LAT'])
+    # method='standard' -> the area centroid is the geometry
+    out2 = resdlem_force.select_centroids(gdf, id_col='OWEN_ID',
+                                          method='standard')
+    assert out2.geometry.iloc[1].distance(c) < 1e-6
+    with pytest.raises(ValueError, match="method must be"):
+        resdlem_force.select_centroids(gdf, id_col='OWEN_ID', method='x')
+    with pytest.raises(TypeError):                  # old name, never released
+        resdlem_force.select_centroids(gdf, id_col='OWEN_ID',
+                                       point='internal')
+
+
+def pd_isna(v):
+    import pandas as pd
+    return pd.isna(v)
+
+
+def test_select_centroids_geographic_path_and_polars(tmp_path):
+    import resdlem_force
+    gdf = _centroid_inputs()
+    ref = resdlem_force.select_centroids(gdf, id_col='OWEN_ID')
+    # same polygons in lon/lat, from a GeoPackage layer: same points
+    ll = gdf.to_crs(4326)
+    path = tmp_path / 'res.gpkg'
+    ll.to_file(path, layer='reservoirs', driver='GPKG')
+    out = resdlem_force.select_centroids(str(path), id_col='OWEN_ID',
+                                         layer='reservoirs')
+    assert out.crs.to_epsg() == 4326
+    for c in ('CEN_LON', 'CEN_LAT'):
+        assert out[c].tolist() == pytest.approx(ref[c].tolist(), abs=1e-7)
+    for c in ('INT_LON', 'INT_LAT'):          # square: = its centroid
+        assert out[c].iloc[0] == pytest.approx(ref[c].iloc[0], abs=1e-7)
+    # U: the pole of inaccessibility of a symmetric U is in either arm (equal
+    # distance); the lon/lat round trip may pick the other one -- inside both
+    assert ll.geometry.iloc[1].contains(out.geometry.iloc[1])
+    assert out['CEN_INSIDE'].tolist() == [True, False]
+    # the output writes to a shapefile (column names <= 10 characters)
+    out.to_file(tmp_path / 'pts.shp')
+    # polars input -> polars frame
+    tbl = pl.DataFrame({'OWEN_ID': ['sq', 'u'],
+                        'geometry': list(shapely.to_wkb(gdf.geometry.values))})
+    p = resdlem_force.select_centroids(tbl, id_col='OWEN_ID',
+                                       crs='EPSG:5070')
+    assert p.columns == ['OWEN_ID', 'CEN_LON', 'CEN_LAT', 'INT_LON',
+                         'INT_LAT', 'CEN_INSIDE']
+    assert p['CEN_LAT'].to_list() == pytest.approx(ref['CEN_LAT'].tolist())
+    assert p['INT_LAT'].to_list() == pytest.approx(ref['INT_LAT'].tolist())
+    with pytest.raises(ValueError, match='crs is required'):
+        resdlem_force.select_centroids(tbl, id_col='OWEN_ID')

@@ -175,13 +175,24 @@ def internal_points(gs: GeometrySet) -> np.ndarray:
     pole of inaccessibility (polylabel) of the largest part. Computed in a
     projected CRS; geographic input is projected to EPSG:5070 first.
     """
+    return centroids_and_internal_points(gs)[1]
+
+
+def centroids_and_internal_points(gs: GeometrySet):
+    """(area centroids, internal points, centroid inside?) -- the points in
+    EPSG:4326 (lon/lat). The centroid is computed in a projected CRS (the
+    input CRS if projected, else EPSG:5070) and may fall outside the polygon
+    (C- or U-shaped reservoirs, several parts); the internal point is the
+    centroid when it is inside, otherwise the pole of inaccessibility of the
+    largest part (see internal_points)."""
     if gs.crs.is_geographic:
         work = reproject(gs.geoms, gs.crs, CENTROID_CRS)
         work_crs = pyproj.CRS.from_user_input(CENTROID_CRS)
     else:
         work, work_crs = gs.geoms, gs.crs
 
-    pts = shapely.centroid(work)
+    cents = shapely.centroid(work)
+    pts = cents.copy()
     inside = shapely.within(pts, work)
     for i in np.flatnonzero(~inside):
         part = max(polygon_parts(work[i]), key=lambda p: p.area)
@@ -192,7 +203,8 @@ def internal_points(gs: GeometrySet) -> np.ndarray:
         bad = [gs.ids[i] for i in np.flatnonzero(~ok)]
         raise RuntimeError(f'internal point not inside polygon for '
                            f'{len(bad)} IDs: {bad[:10]}')
-    return reproject(pts, work_crs, 'EPSG:4326')
+    return (reproject(cents, work_crs, 'EPSG:4326'),
+            reproject(pts, work_crs, 'EPSG:4326'), np.asarray(inside))
 
 
 def internal_point_lat(gs: GeometrySet) -> np.ndarray:
