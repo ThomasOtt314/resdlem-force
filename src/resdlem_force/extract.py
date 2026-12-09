@@ -612,7 +612,9 @@ def extract_urma(data, *, id_col: str, config: RunConfig, dates=None,
                  start=None, end=None, urma_cells_col: str = 'urma_cells',
                  prism_cells_col: str | None = 'prism_cells',
                  urma_crs=None, prism_crs=None, precip: bool = True,
-                 allow_partial: bool = False, engine: str = 'local'):
+                 allow_partial: bool = False, engine: str = 'local',
+                 reservoir_col: str | None = None, reservoir_crs=None,
+                 fetch_crs=None):
     """Extract the URMA forcing variables (+ precip) and return them as a
     pandas DataFrame, one row per reservoir and day, sorted by id and date.
     What to do with it (write parquet, load to a database, ...) is up to the
@@ -635,9 +637,36 @@ def extract_urma(data, *, id_col: str, config: RunConfig, dates=None,
     QuotaExceededError if the estimate exceeds what is left. If the quota
     cannot be read, that is printed and the run continues.
 
+    reservoir_col      : optional: a column with the RESERVOIR polygons (not
+                         the cells). Given -> an extra column `fch_m` (m):
+                         the reservoir's fetch length (extract_fetch, area /
+                         width) at that day's wind direction th, nearest
+                         whole degree. GeoSeries column: its own CRS; WKB /
+                         WKT (or polars input): reservoir_crs required.
+                         Computed locally, once per run (~5 s for 44,000
+                         reservoirs), before any Earth Engine request.
+    fetch_crs          : optional projected CRS to compute the fetch in (e.g.
+                         'EPSG:5070'); the polygons are reprojected to it.
+                         Default: their own CRS if projected in metres,
+                         otherwise EPSG:5070. fch_m is in metres either way.
+
     Holds every row in memory (all reservoirs: ~1.4 million rows per month
     of dates). For long periods call it per year or month.
     """
+    if reservoir_col is not None:
+        from .fetch import fetch_by_degree
+        fetch_tbl = fetch_by_degree(data, id_col=id_col,
+                                    reservoir_col=reservoir_col,
+                                    reservoir_crs=reservoir_crs,
+                                    work_crs=fetch_crs)
+        df = extract_urma(data, id_col=id_col, config=config, dates=dates,
+                          start=start, end=end,
+                          urma_cells_col=urma_cells_col,
+                          prism_cells_col=prism_cells_col,
+                          urma_crs=urma_crs, prism_crs=prism_crs,
+                          precip=precip, allow_partial=allow_partial,
+                          engine=engine)
+        return _add_fetch(df, id_col, fetch_tbl)
     if engine == 'local':
         return _extract_local(data, id_col=id_col, config=config,
                               dates=dates, start=start, end=end,
@@ -671,6 +700,15 @@ def extract_urma(data, *, id_col: str, config: RunConfig, dates=None,
         raise RuntimeError('no jobs succeeded')
     out = _finalize(pl.concat(frames), plan)
     return _to_pandas(out.sort([plan.id_col, 'date']))
+
+
+def _add_fetch(df, id_col, fetch_tbl):
+    """extract_urma output + `fch_m` (m) at each row's th, placed after th."""
+    from .fetch import FETCH_COL, daily_fetch
+    row_of, fetch = fetch_tbl
+    vals = daily_fetch(row_of, fetch, df[id_col].tolist(), df['th'].to_numpy())
+    df.insert(df.columns.get_loc('th') + 1, FETCH_COL, vals)
+    return df
 
 
 def _extract_local(data, *, id_col, config, dates, start, end, urma_col,

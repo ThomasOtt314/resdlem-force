@@ -1,29 +1,40 @@
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+"""Daily URMA forcing (met + PRISM precip) for 10 reservoirs, with the daily
+fetch (fch_m) from the original reservoir polygons."""
 
 import logging
+
 import geopandas as gpd
 import resdlem_force
 
-URMA_CELLS_FILE = '/Users/Thomas.Ott@dri.edu/Documents/delete/owen_master_v1_urma_cells.gpkg'
-PRISM_CELLS_FILE = '/Users/Thomas.Ott@dri.edu/Documents/delete/owen_master_v1_prism_cells.gpkg'
+RESERVOIR_FILE = '/Users/Thomas.Ott@dri.edu/Documents/Work_Projects/nasa_revap/gis/owen_master_v2/owen_master_v2.shp'
 ID_COL = 'OWEN_ID'
+N_RESERVOIRS = 10              # the first 10 reservoirs in the file
 START, END = '2020-07-01', '2020-07-31'
 PROJECT_ID = 'nasa-revap'
-N_WORKERS = 20
-PRECIP = True
+N_WORKERS = 8
+OUT_CSV = 'urma_forcing.csv'
 
 if __name__ == '__main__':
     logging.basicConfig(level=logging.WARNING)
     logging.getLogger('resdlem_force').setLevel(logging.INFO)
-    urma = gpd.read_file(URMA_CELLS_FILE)[[ID_COL, 'geometry']]
-    prism = gpd.read_file(PRISM_CELLS_FILE).set_index(ID_COL).geometry
-    table = urma.rename_geometry('urma_cells')
-    table['prism_cells'] = gpd.GeoSeries(
-        prism.reindex(table[ID_COL]).values, index=table.index, crs=prism.crs)
-
     cfg = resdlem_force.RunConfig(project=PROJECT_ID, n_workers=N_WORKERS)
-    df = resdlem_force.extract_urma(table, id_col=ID_COL, start=START, end=END,
-                                   config=cfg, precip=PRECIP)
-    print(df)
+
+    res = gpd.read_file(RESERVOIR_FILE)[[ID_COL, 'geometry']].head(N_RESERVOIRS)
+    urma = resdlem_force.select_urma_cells(res, id_col=ID_COL, config=cfg)
+    prism = resdlem_force.select_prism_cells(res, id_col=ID_COL, config=cfg)
+
+    # one row per reservoir: URMA cells, PRISM cells, original polygon
+    table = urma[[ID_COL, 'geometry']].rename_geometry('urma_cells')
+    p = prism.set_index(ID_COL).geometry
+    table['prism_cells'] = gpd.GeoSeries(p.reindex(table[ID_COL]).values,
+                                         index=table.index, crs=p.crs)
+    r = res.set_index(ID_COL).geometry
+    table['reservoir'] = gpd.GeoSeries(r.reindex(table[ID_COL]).values,
+                                       index=table.index, crs=r.crs)
+
+    df = resdlem_force.extract_urma(table, id_col=ID_COL, config=cfg,
+                                    start=START, end=END,
+                                    reservoir_col='reservoir')
+    df.to_csv(OUT_CSV, index=False)
+    print(df[[ID_COL, 'date', 'th', 'fch_m', 'vs2m', 'tmax', 'pr']].head())
+    print(f'{len(df)} rows -> {OUT_CSV}')

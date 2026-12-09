@@ -2491,3 +2491,107 @@ def test_select_centroids_geographic_path_and_polars(tmp_path):
     assert p['INT_LAT'].to_list() == pytest.approx(ref['INT_LAT'].tolist())
     with pytest.raises(ValueError, match='crs is required'):
         resdlem_force.select_centroids(tbl, id_col='OWEN_ID')
+
+
+# --- daily fetch in extract_urma --------------------------------------------------------
+def _rect_reservoirs(ids, crs='EPSG:5070'):
+    """Rectangles 1000 m E-W x 200 m N-S (fetch: wind from 90 -> 1000 m,
+    from 0 -> 200 m)."""
+    import geopandas as gpd
+    from shapely.geometry import box
+    x0, y0 = -2_000_000, 2_000_000
+    g = gpd.GeoSeries([box(x0 + 5000 * k, y0, x0 + 5000 * k + 1000, y0 + 200)
+                       for k in range(len(ids))], crs='EPSG:5070')
+    return g.to_crs(crs)
+
+
+def test_daily_fetch_lookup():
+    from resdlem_force.fetch import daily_fetch
+    fetch = np.arange(2 * 360, dtype=float).reshape(2, 360)
+    row_of = {'a': 0, 'b': 1}
+    out = daily_fetch(row_of, fetch, ['a', 'a', 'b', 'b', 'a', 'zz'],
+                      [0.0, 359.6, 89.4, np.nan, 720.2, 10.0])
+    assert out[:3].tolist() == [0.0, 0.0, 360 + 89]     # 359.6 -> 0
+    assert np.isnan(out[3]) and np.isnan(out[5])        # no th / no polygon
+    assert out[4] == 0.0                                 # 720.2 -> 0
+
+
+def test_extract_urma_fetch_column(monkeypatch):
+    ex, ul = _fake_urma_local(monkeypatch)              # WDIR (th) = 90
+    gdf, pdf, _ = _two_geom_inputs()
+    gdf['reservoir'] = _rect_reservoirs(gdf['OWEN_ID'].tolist())
+    cfg = RunConfig(project='x', n_workers=1, check_quota=False)
+    df = ex.extract_urma(gdf, id_col='OWEN_ID', config=cfg,
+                         dates='2020-07-15', reservoir_col='reservoir')
+    cols = list(df.columns)
+    assert cols[cols.index('th') + 1] == 'fch_m'
+    assert df['fch_m'].tolist() == pytest.approx([1000.0] * 3)
+    # without reservoir_col: output unchanged, no fetch column
+    plain = ex.extract_urma(gdf, id_col='OWEN_ID', config=cfg,
+                            dates='2020-07-15')
+    assert 'fch_m' not in plain.columns
+    assert list(plain.columns) == [c for c in cols if c != 'fch_m']
+    # polygons in lon/lat and in US-feet: fetch still in metres
+    for crs in ('EPSG:4326', 'EPSG:2227'):
+        g2 = gdf.copy()
+        g2['reservoir'] = _rect_reservoirs(gdf['OWEN_ID'].tolist(), crs)
+        d2 = ex.extract_urma(g2, id_col='OWEN_ID', config=cfg,
+                             dates='2020-07-15', reservoir_col='reservoir')
+        assert d2['fch_m'].tolist() == pytest.approx([1000.0] * 3, rel=2e-3)
+
+
+def test_extract_urma_fetch_input_errors(monkeypatch):
+    ex, ul = _fake_urma_local(monkeypatch)
+    gdf, pdf, _ = _two_geom_inputs()
+    cfg = RunConfig(project='x', n_workers=1, check_quota=False)
+    with pytest.raises(KeyError, match='nope'):
+        ex.extract_urma(gdf, id_col='OWEN_ID', config=cfg,
+                        dates='2020-07-15', reservoir_col='nope')
+    p2 = pdf.with_columns(pl.Series('reservoir', list(shapely.to_wkb(
+        _rect_reservoirs(pdf['OWEN_ID'].to_list()).values))))
+    with pytest.raises(ValueError, match='reservoir_crs'):
+        ex.extract_urma(p2, id_col='OWEN_ID', config=cfg,
+                        dates='2020-07-15', reservoir_col='reservoir',
+                        urma_crs='EPSG:4326', prism_crs='EPSG:4269')
+
+
+def test_fch_m_equals_extract_fetch(monkeypatch):
+    """extract_urma's fch_m = extract_fetch at the day's th (here 90)."""
+    import resdlem_force
+    ex, ul = _fake_urma_local(monkeypatch)              # th = 90
+    gdf, _, _ = _two_geom_inputs()
+    gdf['reservoir'] = _rect_reservoirs(gdf['OWEN_ID'].tolist())
+    for k, g in enumerate(gdf['reservoir']):           # make them differ
+        gdf.loc[k, 'reservoir'] = shapely.affinity.scale(g, 1 + k, 1)
+    cfg = RunConfig(project='x', n_workers=1, check_quota=False)
+    df = ex.extract_urma(gdf, id_col='OWEN_ID', config=cfg,
+                         dates='2020-07-15', reservoir_col='reservoir')
+    tbl = gdf[['OWEN_ID']].set_geometry(gdf['reservoir'])
+    f = resdlem_force.extract_fetch(tbl, id_col='OWEN_ID', angles=[90])
+    want = dict(zip(f['OWEN_ID'], f['angle_90']))
+    for rid, v in zip(df['OWEN_ID'], df['fch_m']):
+        assert v == pytest.approx(want[rid])
+
+
+def test_extract_urma_fetch_crs(monkeypatch):
+    """fetch_crs: computed in the CRS asked for; fch_m in metres even when
+    that CRS is in feet (= extract_fetch in that CRS x foot length)."""
+    import resdlem_force
+    ex, ul = _fake_urma_local(monkeypatch)              # th = 90
+    gdf, _, _ = _two_geom_inputs()
+    gdf['reservoir'] = _rect_reservoirs(gdf['OWEN_ID'].tolist(), 'EPSG:4326')
+    cfg = RunConfig(project='x', n_workers=1, check_quota=False)
+    tbl = gdf[['OWEN_ID']].set_geometry(gdf['reservoir'])
+    for crs, to_m in (('EPSG:5070', 1.0), ('EPSG:2227', 1200 / 3937)):
+        df = ex.extract_urma(gdf, id_col='OWEN_ID', config=cfg,
+                             dates='2020-07-15', reservoir_col='reservoir',
+                             fetch_crs=crs)
+        f = resdlem_force.extract_fetch(tbl, id_col='OWEN_ID', angles=[90],
+                                        work_crs=crs)
+        want = dict(zip(f['OWEN_ID'], f['angle_90'] * to_m))
+        assert df['fch_m'].tolist() == pytest.approx(
+            [want[i] for i in df['OWEN_ID']], rel=1e-9)
+    with pytest.raises(ValueError, match='projected'):
+        ex.extract_urma(gdf, id_col='OWEN_ID', config=cfg,
+                        dates='2020-07-15', reservoir_col='reservoir',
+                        fetch_crs='EPSG:4326')

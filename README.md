@@ -54,6 +54,7 @@ See `scripts/` folder for full examples.
 | [`select_prism_cells`](#select_prism_cells) | reservoir polygons → PRISM 800 m cells (precipitation) |
 | [`select_gridmet_cells`](#select_gridmet_cells) | reservoir polygons → gridMET 4 km cells (CFS-gridMET forecast) |
 | [`select_centroids`](#select_centroids) | reservoir polygons → area centroid and internal point of each (no Earth Engine) |
+| [`extract_fetch`](#extract_fetch) | reservoir polygons → fetch length (area / width) at each wind direction (no Earth Engine) |
 | [`extract_urma`](#extract-forcing-data) | URMA and PRISM cells → daily forcing data (pandas DataFrame) |
 | [`extract_urma_cfs`](#extract-urma-cfs-forecast) | URMA and PRISM cells → 42-day CFS forecast bias-corrected to URMA (`urma_cfs`) and PRISM precipitation (`prism_cfs`), 16 members and ensemble statistics (pandas DataFrame) |
 | [`extract_cfs_gridmet`](#extract-cfs-gridmet-forecast) | gridMET cells → 28-day CFS-gridMET forecast with the RTMA-gridMET bias correction, 48 members (pandas DataFrame) |
@@ -183,6 +184,8 @@ URMA and PRISM cells in, daily forcing data out.
 | `urma_cells_col`, `prism_cells_col` | optional: other names for the two geometry columns |
 | `allow_partial` | optional: `True` returns the rows that succeeded instead of raising on a failure; default `False` |
 | `engine` | optional: `'local'` (default) reads the stored URMA and PRISM values at every pixel of the cells with Earth Engine `getRegion` and computes the derived variables, the means and the precipitation fallback on your computer; `'ee'` does it in Earth Engine with `reduceRegions` (versions 1.0–1.3). Same values; for a 30-day pull `'local'` used about 37% less Earth Engine compute and half the time (about the same for a single day) |
+| `reservoir_col` | optional: a column holding the **reservoir polygons** (the original outlines, not the cells). When given, the output gets `fch_m`, the daily fetch. A GeoSeries column carries its own CRS; for WKB/WKT or polars input also pass `reservoir_crs` |
+| `fetch_crs` | optional: projected CRS to compute the fetch in (e.g. `'EPSG:5070'`). Default: the polygons' CRS if projected in metres, otherwise EPSG:5070. `fch_m` is in metres either way. |
 
 #### Output
 
@@ -201,6 +204,7 @@ A pandas DataFrame, one row per reservoir and day.
 | `etr` | alfalfa reference ET | mm/day |
 | `eto` | grass reference ET | mm/day |
 | `th` | wind direction | deg |
+| `fch_m` | fetch: the reservoir's fetch length (`extract_fetch`, area / width) at that day's wind direction `th`, nearest whole degree. Only with `reservoir_col` | m |
 | `sph` | specific humidity | kg/kg |
 | `pres` | atmospheric pressure | Pa |
 | `pr_source` | `prism800`, `prism4k` or `urma` |  |
@@ -258,6 +262,47 @@ import resdlem_force
 pts = resdlem_force.select_centroids('reservoirs.gpkg', id_col='ID')
 pts.to_file('reservoir_points.gpkg')
 print(pts[~pts['CEN_INSIDE']])          # reservoirs whose centroid is outside
+```
+
+---
+
+### extract_fetch
+
+`resdlem_force.extract_fetch(geometry, id_col, angles=range(360), ...)`
+
+Reservoir polygons in, fetch length at each wind direction out. Runs on your computer; no Earth Engine and no `config` needed.
+
+Fetch at an angle is the polygon area divided by its width, where the width is the polygon's east-west extent after rotating it counter-clockwise by that angle (Zhao and Gao, 2019). The angle is the direction the wind blows **from**: 90 = wind from the east. Computed in your CRS if it is projected, otherwise in EPSG:5070.
+
+#### Inputs
+
+| argument | description |
+| --- | --- |
+| `geometry` | the reservoir polygons: a GeoDataFrame, a `.shp` / `.gpkg` path, or a polars DataFrame with WKB/WKT geometry (then `crs` is required) |
+| `id_col` | name of the unique reservoir ID column |
+| `angles` | optional: wind-from directions in degrees; default 0, 1, ..., 359 |
+| `layer` | optional: layer of a multi-layer GeoPackage |
+| `out_csv` | optional: path to also write the table as a CSV, in the layout below (no index, full precision) |
+| `work_crs` | optional: projected CRS to compute in, e.g. `'EPSG:5070'`, `'EPSG:32611'`, `26911`. The polygons are reprojected to it whatever CRS the file is in; Area, the angles and `Unit` are in its units. Default: the file's CRS if projected, otherwise EPSG:5070. A geographic CRS is rejected. |
+
+#### Output
+
+A pandas DataFrame (polars DataFrame for polars input), one row per reservoir in input order. It is not a GeoDataFrame: 360 columns do not fit a shapefile, so join it on `id_col` if you need the geometry.
+
+| column | description |
+| --- | --- |
+| `id_col` | the reservoir ID |
+| `Area` | polygon area, holes subtracted, in squared CRS units |
+| `Unit` | linear unit of the CRS, e.g. `meter` |
+| `angle_0` ... `angle_359` | fetch at that angle, in CRS linear units; NaN if the width is 0 |
+
+#### Example
+
+```python
+import resdlem_force
+
+fetch = resdlem_force.extract_fetch('reservoirs.gpkg', id_col='OWEN_ID',
+                                    out_csv='reservoir_fetchlengths.csv')
 ```
 
 ---
