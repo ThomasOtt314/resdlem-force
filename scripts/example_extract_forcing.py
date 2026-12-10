@@ -1,5 +1,5 @@
 """Daily URMA forcing (met + PRISM precip) for 10 reservoirs, with the daily
-fetch (fch_m) from the original reservoir polygons."""
+fetch (fch) from the original reservoir polygons."""
 
 import logging
 
@@ -36,5 +36,5 @@ if __name__ == '__main__':
                                     start=START, end=END,
                                     reservoir_col='reservoir')
     df.to_csv(OUT_CSV, index=False)
-    print(df[[ID_COL, 'date', 'th', 'fch_m', 'vs2m', 'tmax', 'pr']].head())
+    print(df[[ID_COL, 'date', 'wdir', 'fch', 'ws2m', 'tmax', 'pr']].head())
     print(f'{len(df)} rows -> {OUT_CSV}')

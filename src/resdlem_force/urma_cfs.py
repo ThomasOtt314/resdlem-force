@@ -330,13 +330,16 @@ def extract_urma_cfs(data, *, id_col: str, config: RunConfig,
                          urma_cells_col: str = 'urma_cells',
                          prism_cells_col: str | None = 'prism_cells',
                          urma_crs=None, prism_crs=None, precip: bool = True,
-                         allow_partial: bool = False, engine: str = 'local'):
+                         allow_partial: bool = False, engine: str = 'local',
+                         reservoir_col: str | None = None,
+                         reservoir_crs=None, fetch_crs=None):
     """URMA/PRISM bias-corrected CFSv2 forecast for each reservoir, as a
     pandas DataFrame: one row per reservoir x member x forecast day, sorted
     by id, member, date. Columns: id, init_date ('YYYYMMDD', the CFS run),
-    member ('ens01'-'ens16', or a statistic), lead_day (1-42), date ('YYYYMMDD', the
-    forecast day), pr, tmax, tmin, vpd, vs2m, srad, etr, eto, th, sph,
-    pres (same names and units as extract_urma), pr_source ('prism_cfs':
+    member ('ens01'-'ens16', or a statistic), lead_day (1-42), date
+    ('YYYYMMDD', the forecast day), tmin, tmax, pres, sph, ws2m, wdir, srad,
+    vpd, etr, eto, pr, (fch) (same names and units as extract_urma),
+    pr_source ('prism_cfs':
     precipitation is the PRISM bias-corrected CFS; the other variables are
     URMA bias-corrected CFS, 'urma_cfs'), processed_date.
     {data}
@@ -376,7 +379,39 @@ def extract_urma_cfs(data, *, id_col: str, config: RunConfig,
     config.eecu_s_per_reservoir_day_cfs EECU-s each (engine='local'), or
     reservoir x member x day at config.eecu_s_per_reservoir_member_day_cfs
     (engine='ee').
+
+    reservoir_col,
+    reservoir_crs,
+    fetch_crs          : as in extract_urma: given reservoir_col -> `fch`
+                         (m), the reservoir's fetch at each row's forecast
+                         wind direction wdir (per member and day).
     """
+    from .extract import _add_fetch
+    from .outputs import finish
+    fetch_tbl = None
+    if reservoir_col is not None:
+        from .fetch import fetch_by_degree
+        fetch_tbl = fetch_by_degree(data, id_col=id_col,
+                                    reservoir_col=reservoir_col,
+                                    reservoir_crs=reservoir_crs,
+                                    work_crs=fetch_crs)
+    df = _extract_urma_cfs(data, id_col=id_col, config=config,
+                           init_date=init_date, start=start, end=end,
+                           members=members, urma_cells_col=urma_cells_col,
+                           prism_cells_col=prism_cells_col,
+                           urma_crs=urma_crs, prism_crs=prism_crs,
+                           precip=precip, allow_partial=allow_partial,
+                           engine=engine)
+    if fetch_tbl is not None:
+        df = _add_fetch(df, id_col, fetch_tbl)
+    return finish(df, id_col)
+
+
+def _extract_urma_cfs(data, *, id_col, config, init_date, start, end,
+                      members, urma_cells_col, prism_cells_col, urma_crs,
+                      prism_crs, precip, allow_partial, engine):
+    """extract_urma_cfs without fetch and with the internal column names."""
+
     members = list(dict.fromkeys(members))          # drop repeats, keep order
     allowed = CFS_MEMBERS + CFS_STATS
     unknown = [m for m in members if m not in allowed]

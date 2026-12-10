@@ -32,6 +32,18 @@ from resdlem_force.geometry import (chunked, internal_point_lat, load_geometries
 
 
 # --- dates ------------------------------------------------------------------
+# Public output layouts (2.0.0): spelled out so a change is deliberate.
+URMA_PUBLIC = ['OWEN_ID', 'date', 'tmin', 'tmax', 'tavg', 'pres', 'sph', 'ws2m',
+               'wdir', 'srad', 'vpd', 'etr', 'eto', 'pr', 'pr_source',
+               'urma_status', 'processed_date']
+URMA_CFS_PUBLIC = ['OWEN_ID', 'init_date', 'member', 'lead_day', 'date',
+                   'tmin', 'tmax', 'tavg', 'pres', 'sph', 'ws2m', 'wdir',
+                   'srad',
+                   'vpd', 'etr', 'eto', 'pr', 'pr_source', 'processed_date']
+GRIDMET_PUBLIC = ['OWEN_ID', 'member', 'date', 'tmin', 'tmax', 'tavg', 'sph',
+                  'ws2m',
+                  'srad', 'vpd', 'eto', 'pr', 'processed_date']
+
 def test_single_date_formats():
     assert normalize_dates('2020-07-15') == [dt.date(2020, 7, 15)]
     assert normalize_dates('20200715') == [dt.date(2020, 7, 15)]
@@ -1061,7 +1073,6 @@ def test_extract_urma_end_to_end_fake_ee(monkeypatch):
     """extract_urma returns a pandas DataFrame: output columns in order,
     numbers float64, text object, sorted by id and date."""
     import pandas as pd
-    from resdlem_force.config import OUTPUT_COLS_AFTER_ID
     ex = _fake_ee_run(monkeypatch)
     gdf, _, _ = _two_geom_inputs()
     cfg = RunConfig(project='x', n_workers=1, check_quota=False,
@@ -1069,7 +1080,7 @@ def test_extract_urma_end_to_end_fake_ee(monkeypatch):
     df = ex.extract_urma(gdf, id_col='OWEN_ID', config=cfg,
                          start='2020-07-15', end='2020-07-17')
     assert isinstance(df, pd.DataFrame)
-    assert list(df.columns) == ['OWEN_ID'] + OUTPUT_COLS_AFTER_ID
+    assert list(df.columns) == URMA_PUBLIC
     assert len(df) == 3 * 3                           # 3 reservoirs x 3 days
     assert set(df['pr_source']) == {'prism800'}
     assert df['pr'].tolist() == [2.0] * 9
@@ -1671,7 +1682,7 @@ def test_extract_urma_cfs_end_to_end_fake_ee(monkeypatch):
     df = fc.extract_urma_cfs(gdf, id_col='OWEN_ID', config=cfg,
                                  members=['ens01', 'ens16'])
     assert isinstance(df, pd.DataFrame)
-    assert list(df.columns) == ['OWEN_ID'] + fc.FORECAST_COLS_AFTER_ID
+    assert list(df.columns) == URMA_CFS_PUBLIC
     assert len(df) == 3 * 2 * 42
     assert set(df['member']) == {'ens01', 'ens16'}
     assert set(df['init_date']) == {'20261130'}
@@ -1901,7 +1912,7 @@ def test_extract_cfs_gridmet_end_to_end_fake_ee(monkeypatch):
                                 members=['ens01', 'ens48'],
                                 gridmet_cells_col='urma_cells')
     assert isinstance(df, pd.DataFrame)
-    assert list(df.columns) == ['OWEN_ID'] + cg.GRIDMET_COLS_AFTER_ID
+    assert list(df.columns) == GRIDMET_PUBLIC
     # all stored dates (union 12-03..12-31) x 2 members x 3 reservoirs
     assert len(df) == 3 * 2 * 29
     assert set(df['member']) == {'ens01', 'ens48'}
@@ -2117,7 +2128,7 @@ def test_extract_urma_cfs_local_engine_fake_ee(monkeypatch):
                              members=['ens01', 'ens02'], start='2026-12-01',
                              end='2026-12-10')
     assert isinstance(df, pd.DataFrame)
-    assert list(df.columns) == ['OWEN_ID'] + fc.FORECAST_COLS_AFTER_ID
+    assert list(df.columns) == URMA_CFS_PUBLIC
     # 3 reservoirs x (10 + 9) member-days; ens02 lacks 12-05
     assert len(df) == 3 * 19
     assert not ((df['member'] == 'ens02') & (df['date'] == '20261205')).any()
@@ -2128,10 +2139,10 @@ def test_extract_urma_cfs_local_engine_fake_ee(monkeypatch):
     # constants through the formulas
     ea, p = 1.1, 100000.0
     assert r['tmin'] == pytest.approx(4.0)
-    assert r['vs2m'] == pytest.approx(3.0 * 4.87 / m_.log(67.8 * 10 - 5.42)
+    assert r['ws2m'] == pytest.approx(3.0 * 4.87 / m_.log(67.8 * 10 - 5.42)
                                       * 0.5)
     assert r['srad'] == pytest.approx(135.0) and r['eto'] == pytest.approx(2.4)
-    assert r['th'] == pytest.approx(10.0)
+    assert r['wdir'] == pytest.approx(10.0)
     assert r['sph'] == pytest.approx(0.622 * ea / (p / 1000 - 0.378 * ea))
     # B42 = 41 days x 2.0 (one climatology day missing -> skipped, like
     # ImageCollection.sum); pr = PRATE_G x B42
@@ -2211,7 +2222,7 @@ def test_extract_cfs_gridmet_local_engine_fake_ee(monkeypatch):
     df = cg.extract_cfs_gridmet(gdf, id_col='OWEN_ID', config=cfg,
                                 members=['ens01', 'ens48'],
                                 gridmet_cells_col='prism_cells')
-    assert list(df.columns) == ['OWEN_ID'] + cg.GRIDMET_COLS_AFTER_ID
+    assert list(df.columns) == GRIDMET_PUBLIC
     assert len(df) == 3 * 2 * 29
     d3, d31 = df[df['date'] == '20261203'], df[df['date'] == '20261231']
     assert d3['eto'].isna().all() and (d3['srad'] == 2.0).all()
@@ -2271,13 +2282,12 @@ def _fake_urma_local(monkeypatch, urma_days=('20200715', '20200716',
 
 def test_extract_urma_local_engine_fake_ee(monkeypatch):
     import math as m_
-    from resdlem_force.config import OUTPUT_COLS_AFTER_ID
     ex, ul = _fake_urma_local(monkeypatch)
     gdf, _, urma_ll = _two_geom_inputs()
     cfg = RunConfig(project='x', n_workers=1, check_quota=False)
     df = ex.extract_urma(gdf, id_col='OWEN_ID', config=cfg,
                          start='2020-07-15', end='2020-07-17')
-    assert list(df.columns) == ['OWEN_ID'] + OUTPUT_COLS_AFTER_ID
+    assert list(df.columns) == URMA_PUBLIC
     assert len(df) == 3 * 3
     assert set(df['urma_status']) == {'permanent'}
     src = {(r.OWEN_ID, r.date): (r.pr_source, r.pr) for r in df.itertuples()}
@@ -2292,8 +2302,8 @@ def test_extract_urma_local_engine_fake_ee(monkeypatch):
     q, p = 0.006, 100.0
     ea = q * p / (0.622 + 0.378 * q)
     es = lambda t: 0.6108 * m_.exp(17.27 * t / (t + 237.3))
-    assert r['tmin'] == 5.0 and r['th'] == 90.0 and r['sph'] == 0.006
-    assert r['vs2m'] == pytest.approx(3.0 * 4.87 / m_.log(67.8 * 10 - 5.42))
+    assert r['tmin'] == 5.0 and r['wdir'] == 90.0 and r['sph'] == 0.006
+    assert r['ws2m'] == pytest.approx(3.0 * 4.87 / m_.log(67.8 * 10 - 5.42))
     assert r['vpd'] == pytest.approx(max((es(r['tmax']) + es(5.0)) / 2 - ea,
                                          0))
     # tmax = mean URMA pixel-centre longitude ('a': 4 pixels)
@@ -2524,20 +2534,20 @@ def test_extract_urma_fetch_column(monkeypatch):
     df = ex.extract_urma(gdf, id_col='OWEN_ID', config=cfg,
                          dates='2020-07-15', reservoir_col='reservoir')
     cols = list(df.columns)
-    assert cols[cols.index('th') + 1] == 'fch_m'
-    assert df['fch_m'].tolist() == pytest.approx([1000.0] * 3)
+    assert cols == URMA_PUBLIC[:14] + ['fch'] + URMA_PUBLIC[14:]
+    assert df['fch'].tolist() == pytest.approx([1000.0] * 3)
     # without reservoir_col: output unchanged, no fetch column
     plain = ex.extract_urma(gdf, id_col='OWEN_ID', config=cfg,
                             dates='2020-07-15')
-    assert 'fch_m' not in plain.columns
-    assert list(plain.columns) == [c for c in cols if c != 'fch_m']
+    assert 'fch' not in plain.columns
+    assert list(plain.columns) == [c for c in cols if c != 'fch']
     # polygons in lon/lat and in US-feet: fetch still in metres
     for crs in ('EPSG:4326', 'EPSG:2227'):
         g2 = gdf.copy()
         g2['reservoir'] = _rect_reservoirs(gdf['OWEN_ID'].tolist(), crs)
         d2 = ex.extract_urma(g2, id_col='OWEN_ID', config=cfg,
                              dates='2020-07-15', reservoir_col='reservoir')
-        assert d2['fch_m'].tolist() == pytest.approx([1000.0] * 3, rel=2e-3)
+        assert d2['fch'].tolist() == pytest.approx([1000.0] * 3, rel=2e-3)
 
 
 def test_extract_urma_fetch_input_errors(monkeypatch):
@@ -2555,8 +2565,8 @@ def test_extract_urma_fetch_input_errors(monkeypatch):
                         urma_crs='EPSG:4326', prism_crs='EPSG:4269')
 
 
-def test_fch_m_equals_extract_fetch(monkeypatch):
-    """extract_urma's fch_m = extract_fetch at the day's th (here 90)."""
+def test_fch_equals_extract_fetch(monkeypatch):
+    """extract_urma's fch = extract_fetch at the day's wdir (here 90)."""
     import resdlem_force
     ex, ul = _fake_urma_local(monkeypatch)              # th = 90
     gdf, _, _ = _two_geom_inputs()
@@ -2569,12 +2579,12 @@ def test_fch_m_equals_extract_fetch(monkeypatch):
     tbl = gdf[['OWEN_ID']].set_geometry(gdf['reservoir'])
     f = resdlem_force.extract_fetch(tbl, id_col='OWEN_ID', angles=[90])
     want = dict(zip(f['OWEN_ID'], f['angle_90']))
-    for rid, v in zip(df['OWEN_ID'], df['fch_m']):
+    for rid, v in zip(df['OWEN_ID'], df['fch']):
         assert v == pytest.approx(want[rid])
 
 
 def test_extract_urma_fetch_crs(monkeypatch):
-    """fetch_crs: computed in the CRS asked for; fch_m in metres even when
+    """fetch_crs: computed in the CRS asked for; fch in metres even when
     that CRS is in feet (= extract_fetch in that CRS x foot length)."""
     import resdlem_force
     ex, ul = _fake_urma_local(monkeypatch)              # th = 90
@@ -2589,9 +2599,60 @@ def test_extract_urma_fetch_crs(monkeypatch):
         f = resdlem_force.extract_fetch(tbl, id_col='OWEN_ID', angles=[90],
                                         work_crs=crs)
         want = dict(zip(f['OWEN_ID'], f['angle_90'] * to_m))
-        assert df['fch_m'].tolist() == pytest.approx(
+        assert df['fch'].tolist() == pytest.approx(
             [want[i] for i in df['OWEN_ID']], rel=1e-9)
     with pytest.raises(ValueError, match='projected'):
         ex.extract_urma(gdf, id_col='OWEN_ID', config=cfg,
                         dates='2020-07-15', reservoir_col='reservoir',
                         fetch_crs='EPSG:4326')
+
+
+def test_extract_urma_cfs_fetch_column(monkeypatch):
+    """extract_urma_cfs(reservoir_col=...): fch per member and day, at that
+    row's forecast wdir, = extract_fetch at round(wdir); right after pr."""
+    import resdlem_force
+    fc = _fake_local(monkeypatch, missing={('ens02', '20261205')},
+                     ppt_gap=3)
+    gdf, _, _ = _two_geom_inputs()
+    gdf['reservoir'] = _rect_reservoirs(gdf['OWEN_ID'].tolist())
+    cfg = RunConfig(project='x', n_workers=1, check_quota=False)
+    df = fc.extract_urma_cfs(gdf, id_col='OWEN_ID', config=cfg,
+                             members=['ens01', 'ens02'], start='2026-12-01',
+                             end='2026-12-03', reservoir_col='reservoir')
+    assert list(df.columns) == (URMA_CFS_PUBLIC[:17] + ['fch']
+                                + URMA_CFS_PUBLIC[17:])
+    assert len(df) == 3 * 2 * 3 and df['fch'].notna().all()
+    tbl = gdf[['OWEN_ID']].set_geometry(gdf['reservoir'])
+    f = resdlem_force.extract_fetch(tbl, id_col='OWEN_ID').set_index('OWEN_ID')
+    for r in df.itertuples():
+        deg = int(np.mod(np.rint(r.wdir), 360))
+        assert r.fch == pytest.approx(f.loc[r.OWEN_ID, f'angle_{deg}'])
+    plain = fc.extract_urma_cfs(gdf, id_col='OWEN_ID', config=cfg,
+                                members=['ens01', 'ens02'],
+                                start='2026-12-01', end='2026-12-03')
+    assert list(plain.columns) == URMA_CFS_PUBLIC
+
+
+def test_finish_names_order_tavg():
+    import pandas as pd
+    from resdlem_force.outputs import finish
+    df = pd.DataFrame({'pr': [1.0, 2.0], 'OWEN_ID': ['a', 'b'],
+                       'tmax': [20.0, np.nan], 'th': [90.0, 10.0],
+                       'vs2m': [3.0, 4.0], 'date': ['20200101'] * 2,
+                       'tmin': [10.0, 5.0], 'fch_m': [7.0, 8.0],
+                       'pr_source': ['x', 'y']})
+    out = finish(df, 'OWEN_ID')
+    assert list(out.columns) == ['OWEN_ID', 'date', 'tmin', 'tmax', 'tavg',
+                                 'ws2m', 'wdir', 'pr', 'fch', 'pr_source']
+    assert out['tavg'].iloc[0] == 15.0 and np.isnan(out['tavg'].iloc[1])
+
+
+def test_tavg_in_every_extract(monkeypatch):
+    """tavg = (tmax + tmin) / 2 in the extract_urma local output."""
+    ex, ul = _fake_urma_local(monkeypatch)
+    gdf, _, _ = _two_geom_inputs()
+    cfg = RunConfig(project='x', n_workers=1, check_quota=False)
+    df = ex.extract_urma(gdf, id_col='OWEN_ID', config=cfg,
+                         dates='2020-07-15')
+    assert df['tavg'].tolist() == pytest.approx(
+        ((df['tmax'] + df['tmin']) / 2).tolist())

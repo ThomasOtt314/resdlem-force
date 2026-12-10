@@ -1,7 +1,7 @@
 """Fetch length of every reservoir at every wind direction (0-359 deg), on
 its own (no Earth Engine), written as a CSV: OWEN_ID, Area, Unit,
 angle_0 ... angle_359. extract_urma(..., reservoir_col=...) uses the same
-calculation for the daily fetch (fch_m) at each day's wind direction."""
+calculation for the daily fetch (fch) at each day's wind direction."""
 
 import resdlem_force
 

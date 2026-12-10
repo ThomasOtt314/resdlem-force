@@ -184,8 +184,8 @@ URMA and PRISM cells in, daily forcing data out.
 | `urma_cells_col`, `prism_cells_col` | optional: other names for the two geometry columns |
 | `allow_partial` | optional: `True` returns the rows that succeeded instead of raising on a failure; default `False` |
 | `engine` | optional: `'local'` (default) reads the stored URMA and PRISM values at every pixel of the cells with Earth Engine `getRegion` and computes the derived variables, the means and the precipitation fallback on your computer; `'ee'` does it in Earth Engine with `reduceRegions` (versions 1.0–1.3). Same values; for a 30-day pull `'local'` used about 37% less Earth Engine compute and half the time (about the same for a single day) |
-| `reservoir_col` | optional: a column holding the **reservoir polygons** (the original outlines, not the cells). When given, the output gets `fch_m`, the daily fetch. A GeoSeries column carries its own CRS; for WKB/WKT or polars input also pass `reservoir_crs` |
-| `fetch_crs` | optional: projected CRS to compute the fetch in (e.g. `'EPSG:5070'`). Default: the polygons' CRS if projected in metres, otherwise EPSG:5070. `fch_m` is in metres either way. |
+| `reservoir_col` | optional: a column holding the **reservoir polygons** (the original outlines, not the cells). When given, the output gets `fch`, the daily fetch. A GeoSeries column carries its own CRS; for WKB/WKT or polars input also pass `reservoir_crs` |
+| `fetch_crs` | optional: projected CRS to compute the fetch in (e.g. `'EPSG:5070'`). Default: the polygons' CRS if projected in metres, otherwise EPSG:5070. `fch` is in metres either way. |
 
 #### Output
 
@@ -195,21 +195,24 @@ A pandas DataFrame, one row per reservoir and day.
 | --- | --- | --- |
 | ID (id\_col) | your reservoir ID, as text |  |
 | `date` | date, `YYYYMMDD` |  |
-| `pr` | precipitation (PRISM 800 m, then PRISM 4 km, then URMA) | mm |
-| `tmax` | maximum temperature | deg C |
 | `tmin` | minimum temperature | deg C |
-| `vpd` | vapor pressure deficit | kPa |
-| `vs2m` | 2 m wind speed | m/s |
+| `tmax` | maximum temperature | deg C |
+| `tavg` | mean temperature, (`tmax` + `tmin`) / 2 | deg C |
+| `pres` | atmospheric pressure | Pa |
+| `sph` | specific humidity | kg/kg |
+| `ws2m` | 2 m wind speed | m/s |
+| `wdir` | wind direction (median over the cells) | deg |
 | `srad` | solar radiation | W/m² |
+| `vpd` | vapor pressure deficit | kPa |
 | `etr` | alfalfa reference ET | mm/day |
 | `eto` | grass reference ET | mm/day |
-| `th` | wind direction | deg |
-| `fch_m` | fetch: the reservoir's fetch length (`extract_fetch`, area / width) at that day's wind direction `th`, nearest whole degree. Only with `reservoir_col` | m |
-| `sph` | specific humidity | kg/kg |
-| `pres` | atmospheric pressure | Pa |
+| `pr` | precipitation (PRISM 800 m, then PRISM 4 km, then URMA) | mm |
+| `fch` | fetch: the reservoir's fetch length (`extract_fetch`, area / width) at that day's wind direction `wdir`, nearest whole degree. Only with `reservoir_col` | m |
 | `pr_source` | `prism800`, `prism4k` or `urma` |  |
 | `urma_status` | `permanent`, `provisional` or `unknown` |  |
 | `processed_date` | date the rows were produced, `YYYY-MM-DD` |  |
+
+Renamed in 2.0.0 (all three `extract_*` functions): `vs2m` → `ws2m`, `th` → `wdir`, `fch_m` → `fch`; `tavg` added. The values are unchanged.
 
 ---
 
@@ -326,6 +329,7 @@ URMA and PRISM cells in, the 42-day CFSv2 forecast out: met variables bias-corre
 | `precip` | optional: `False` skips precipitation (no `pr`, no `prism_cells` column needed); default `True` |
 | `engine` | optional: `'local'` (default) reads the stored climatologies and CFS anomalies and applies the correction locally; `'ee'` computes it in Earth Engine (versions 1.1–1.2). Same values; `'local'` uses about 30× less Earth Engine compute |
 | `allow_partial` | optional: as in `extract_urma` (with `engine='ee'`; the local engine completes or raises) |
+| `reservoir_col`, `reservoir_crs`, `fetch_crs` | optional: as in `extract_urma`. Adds `fch`, the fetch at each member's forecast wind direction `wdir` for that day |
 
 #### Output
 
@@ -338,7 +342,7 @@ A pandas DataFrame, one row per reservoir, member and forecast day.
 | `member` | `ens01` … `ens16`, or a statistic such as `ens_p10` |  |
 | `lead_day` | 1–42 |  |
 | `date` | forecast day, `YYYYMMDD` |  |
-| `pr`, `tmax`, `tmin`, `vpd`, `vs2m`, `srad`, `etr`, `eto`, `th`, `sph`, `pres` | as in `extract_urma` | as in `extract_urma` |
+| `tmin`, `tmax`, `tavg`, `pres`, `sph`, `ws2m`, `wdir`, `srad`, `vpd`, `etr`, `eto`, `pr`, `fch` | as in `extract_urma` (`fch` only with `reservoir_col`; for a statistic such as `ens_p10`, `tavg` is the average of that statistic's `tmax` and `tmin`) | as in `extract_urma` |
 | `pr_source` | `prism_cfs` |  |
 | `processed_date` | date the rows were produced, `YYYY-MM-DD` |  |
 
@@ -377,14 +381,14 @@ if __name__ == '__main__':
 The CFS anomaly of each member and day (forecast vs the CFS reforecast climatology) is applied to the 1991–2020 climatology of the forecast day's month-day, then averaged over the reservoir's cells like `extract_urma`. The CFS value is taken from the 0.94° cell each URMA / PRISM pixel falls in.
 
 1. `tmax`, `tmin`: URMA climatology + CFS difference.
-2. `srad`, `eto`, `etr`, `pres`, `vs2m`: URMA climatology × CFS ratio (wind adjusted from 10 m to 2 m).
-3. `th`: URMA climatology + CFS direction difference, wrapped to 0–360°.
+2. `srad`, `eto`, `etr`, `pres`, `ws2m`: URMA climatology × CFS ratio (wind adjusted from 10 m to 2 m).
+3. `wdir`: URMA climatology + CFS direction difference, wrapped to 0–360°.
 4. `vpd` and `sph`: calculated from the corrected temperatures, vapor pressure and pressure.
 5. `pr`: CFS daily share (`PRATE_G`) × the PRISM 4 km climatology summed over the run's 42 days (`prism_cfs`).
 
-With `engine='local'` (the default) the same calculation is done on your computer: the URMA climatology is read at the centre of every URMA pixel of the reservoir's cells, the PRISM 4 km climatology at every PRISM 800 m pixel, and the CFS anomalies once per 0.94° cell (all members together), with Earth Engine `getRegion`. Each pixel is corrected, then averaged over the reservoir's pixels (wind direction: median), exactly as Earth Engine reduces the corrected image. Nothing is written to disk. A full run of 44,000 reservoirs × 16 members × 28 days measured about 1.7 EECU-h, against about 56 EECU-h computed in Earth Engine. The two engines give the same values, except `th` of very large reservoirs (more than ~100 URMA cells): the local engine takes the exact median of the pixels, while Earth Engine's median reducer is approximate for that many values (checked 2026-12-03: 3 of 2,000 reservoirs, all over 100 cells, differed by up to 1.1°).
+With `engine='local'` (the default) the same calculation is done on your computer: the URMA climatology is read at the centre of every URMA pixel of the reservoir's cells, the PRISM 4 km climatology at every PRISM 800 m pixel, and the CFS anomalies once per 0.94° cell (all members together), with Earth Engine `getRegion`. Each pixel is corrected, then averaged over the reservoir's pixels (wind direction: median), exactly as Earth Engine reduces the corrected image. Nothing is written to disk. A full run of 44,000 reservoirs × 16 members × 28 days measured about 1.7 EECU-h, against about 56 EECU-h computed in Earth Engine. The two engines give the same values, except `wdir` of very large reservoirs (more than ~100 URMA cells): the local engine takes the exact median of the pixels, while Earth Engine's median reducer is approximate for that many values (checked 2026-12-03: 3 of 2,000 reservoirs, all over 100 cells, differed by up to 1.1°).
 
-Ensemble statistics (`ens_p10` etc.) are statistics of the 16 member anomalies, applied like a member. For `tmax`, `tmin`, `srad`, `eto`, `etr`, `pres`, `vs2m` and `pr` that equals the statistic of the corrected members. `vpd` and `sph` of a statistic are calculated from the statistic of their inputs, which come from different members, so they are not exactly the statistic of the members' `vpd` / `sph`.
+Ensemble statistics (`ens_p10` etc.) are statistics of the 16 member anomalies, applied like a member. For `tmax`, `tmin`, `srad`, `eto`, `etr`, `pres`, `ws2m` and `pr` that equals the statistic of the corrected members. `vpd` and `sph` of a statistic are calculated from the statistic of their inputs, which come from different members, so they are not exactly the statistic of the members' `vpd` / `sph`.
 
 ---
 
@@ -416,16 +420,17 @@ A pandas DataFrame, one row per reservoir, member and forecast date.
 | ID (id\_col) | your reservoir ID, as text |  |
 | `member` | `ens01` … `ens48` |  |
 | `date` | forecast date, `YYYYMMDD` |  |
-| `pr` | precipitation | mm |
-| `tmax`, `tmin` | maximum / minimum temperature | °C |
-| `vpd` | vapor pressure deficit | kPa |
-| `vs2m` | wind speed at 2 m | m/s |
-| `srad` | shortwave radiation | W/m² |
-| `eto` | grass reference ET | mm |
+| `tmin`, `tmax` | minimum / maximum temperature | °C |
+| `tavg` | (`tmax` + `tmin`) / 2 | °C |
 | `sph` | specific humidity | kg/kg |
+| `ws2m` | wind speed at 2 m | m/s |
+| `srad` | shortwave radiation | W/m² |
+| `vpd` | vapor pressure deficit | kPa |
+| `eto` | grass reference ET | mm |
+| `pr` | precipitation | mm |
 | `processed_date` | date the rows were produced, `YYYY-MM-DD` |  |
 
-There is no `etr`, wind direction or pressure forecast. The variable collections are not all updated at the same time, so for part of a day their dates can be a day apart. Variables are matched by date, so on the first or last date some variables can be empty (the run logs which).
+There is no `etr`, wind direction (`wdir`, so no `fch`) or pressure forecast. The variable collections are not all updated at the same time, so for part of a day their dates can be a day apart. Variables are matched by date, so on the first or last date some variables can be empty (the run logs which).
 
 #### Example
 
@@ -452,7 +457,7 @@ if __name__ == '__main__':
 For each variable and date, the forecast image of that date is read and the RTMA-gridMET bias of the date's month is applied, then averaged over the reservoir's cells:
 
 1. `tmax`, `tmin`: forecast + bias, Kelvin → °C.
-2. `vs2m`, `srad`, `eto`, `sph`: forecast × bias (wind then adjusted from 10 m to 2 m).
+2. `ws2m`, `srad`, `eto`, `sph`: forecast × bias (wind then adjusted from 10 m to 2 m).
 3. `vpd`, `pr`: as stored, no bias correction.
 
 ---

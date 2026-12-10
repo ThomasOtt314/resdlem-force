@@ -638,9 +638,9 @@ def extract_urma(data, *, id_col: str, config: RunConfig, dates=None,
     cannot be read, that is printed and the run continues.
 
     reservoir_col      : optional: a column with the RESERVOIR polygons (not
-                         the cells). Given -> an extra column `fch_m` (m):
+                         the cells). Given -> an extra column `fch` (m):
                          the reservoir's fetch length (extract_fetch, area /
-                         width) at that day's wind direction th, nearest
+                         width) at that day's wind direction wdir, nearest
                          whole degree. GeoSeries column: its own CRS; WKB /
                          WKT (or polars input): reservoir_crs required.
                          Computed locally, once per run (~5 s for 44,000
@@ -648,25 +648,33 @@ def extract_urma(data, *, id_col: str, config: RunConfig, dates=None,
     fetch_crs          : optional projected CRS to compute the fetch in (e.g.
                          'EPSG:5070'); the polygons are reprojected to it.
                          Default: their own CRS if projected in metres,
-                         otherwise EPSG:5070. fch_m is in metres either way.
+                         otherwise EPSG:5070. fch is in metres either way.
 
     Holds every row in memory (all reservoirs: ~1.4 million rows per month
     of dates). For long periods call it per year or month.
     """
+    from .outputs import finish
+    fetch_tbl = None
     if reservoir_col is not None:
         from .fetch import fetch_by_degree
         fetch_tbl = fetch_by_degree(data, id_col=id_col,
                                     reservoir_col=reservoir_col,
                                     reservoir_crs=reservoir_crs,
                                     work_crs=fetch_crs)
-        df = extract_urma(data, id_col=id_col, config=config, dates=dates,
-                          start=start, end=end,
-                          urma_cells_col=urma_cells_col,
-                          prism_cells_col=prism_cells_col,
-                          urma_crs=urma_crs, prism_crs=prism_crs,
-                          precip=precip, allow_partial=allow_partial,
-                          engine=engine)
-        return _add_fetch(df, id_col, fetch_tbl)
+    df = _extract_urma(data, id_col=id_col, config=config, dates=dates,
+                       start=start, end=end, urma_cells_col=urma_cells_col,
+                       prism_cells_col=prism_cells_col, urma_crs=urma_crs,
+                       prism_crs=prism_crs, precip=precip,
+                       allow_partial=allow_partial, engine=engine)
+    if fetch_tbl is not None:
+        df = _add_fetch(df, id_col, fetch_tbl)
+    return finish(df, id_col)
+
+
+def _extract_urma(data, *, id_col, config, dates, start, end, urma_cells_col,
+                  prism_cells_col, urma_crs, prism_crs, precip,
+                  allow_partial, engine):
+    """extract_urma without fetch and with the internal column names."""
     if engine == 'local':
         return _extract_local(data, id_col=id_col, config=config,
                               dates=dates, start=start, end=end,
@@ -703,7 +711,9 @@ def extract_urma(data, *, id_col: str, config: RunConfig, dates=None,
 
 
 def _add_fetch(df, id_col, fetch_tbl):
-    """extract_urma output + `fch_m` (m) at each row's th, placed after th."""
+    """engine output (internal names) + `fch_m` (m) at each row's th, placed
+    after th. Used by extract_urma and extract_urma_cfs (one value per row:
+    per day, or per member and forecast day)."""
     from .fetch import FETCH_COL, daily_fetch
     row_of, fetch = fetch_tbl
     vals = daily_fetch(row_of, fetch, df[id_col].tolist(), df['th'].to_numpy())

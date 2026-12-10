@@ -402,8 +402,8 @@ def extract_cfs_gridmet(data, *, id_col: str, config: RunConfig,
     """RTMA-gridMET bias-corrected CFSv2 forecast (gridMET 4 km) for each
     reservoir, as a pandas DataFrame: one row per reservoir x member x
     forecast date, sorted by id, member, date. Columns: id, member
-    ('ens01'-'ens48'), date ('YYYYMMDD'), pr (mm), tmax, tmin (degC), vpd
-    (kPa), vs2m (m/s at 2 m), srad (W/m2), eto (mm), sph (kg/kg),
+    ('ens01'-'ens48'), date ('YYYYMMDD'), tmin, tmax (degC), sph (kg/kg),
+    ws2m (m/s at 2 m), srad (W/m2), vpd (kPa), eto (mm), pr (mm),
     processed_date. See the module notes for the bias correction.
 
     data               : one row per reservoir: id_col and the gridMET
@@ -428,6 +428,19 @@ def extract_cfs_gridmet(data, *, id_col: str, config: RunConfig,
     member x date at config.eecu_s_per_reservoir_member_day_cfs_gridmet
     EECU-s each (not measured yet; see RunConfig).
     """
+    from .outputs import finish
+    return finish(_extract_cfs_gridmet(
+        data, id_col=id_col, config=config, start=start, end=end,
+        members=members, gridmet_cells_col=gridmet_cells_col,
+        gridmet_crs=gridmet_crs, allow_partial=allow_partial,
+        engine=engine), id_col)
+
+
+def _extract_cfs_gridmet(data, *, id_col, config, start, end, members,
+                         gridmet_cells_col, gridmet_crs, allow_partial,
+                         engine):
+    """extract_cfs_gridmet with the internal column names."""
+
     members = list(dict.fromkeys(members))
     unknown = [m for m in members if m not in CFS_GRIDMET_MEMBERS]
     if unknown or not members:
